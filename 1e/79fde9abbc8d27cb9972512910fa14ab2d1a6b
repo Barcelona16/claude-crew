@@ -1,0 +1,40 @@
+bin/crew-wake.js
+  s_50e026806f1048::t_cf0e42e97ab7f3 73
+bin/crew-launcher
+  s_50e026806f1048::t_6c40d62f7b0fb7 407-409,411-417,427,431
+  s_50e026806f1048::t_a341b41ec49171 374-381
+  s_50e026806f1048::t_31b36075f3938c 557-571
+  s_50e026806f1048::t_4ce4356e446c70 583
+bin/crew-heartbeat.js
+  s_50e026806f1048::t_709331b1f2cf8d 86
+test/fixtures/claude-launcher-baseline.txt
+  s_50e026806f1048::t_288336f79f0731 1-4
+test/crew-codex-agent.test.sh
+  s_50e026806f1048::t_6ec7ddb051eae1 48-49
+  s_50e026806f1048::t_f0e013ca53b709 60-61,63
+  s_50e026806f1048::t_2208b60c642587 416-417,422-427
+  s_50e026806f1048::t_de6b8117cc4879 195
+  s_50e026806f1048::t_4c7cd6acadcf9b 386-415
+  s_50e026806f1048::t_4d6289ddbab447 218-229,235,239,242,244
+  s_50e026806f1048::t_3a03a9beffbab5 418-421
+  s_50e026806f1048::t_f5fb868bb941bb 385,428-430
+test/crew-wake.test.sh
+  s_50e026806f1048::t_69500d1000fffc 255-257,259-263,269
+  s_50e026806f1048::t_42978d57402552 258,264-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.7",
+  "base_commit_sha": "1e79fde9abbc8d27cb9972512910fa14ab2d1a6b",
+  "prompts": {},
+  "sessions": {
+    "s_50e026806f1048": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "313f2c3b-4f7e-42e4-a031-dacec6182f90",
+        "model": "glm-5.3-flash"
+      },
+      "human_author": "wangqiwang1 <wangqiwang1@jd.com>"
+    }
+  }
+}
