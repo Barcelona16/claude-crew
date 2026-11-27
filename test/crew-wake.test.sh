@@ -177,6 +177,96 @@ rc=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="oldsess" FAKE_TMUX_PANE="$IDLE_P
 [ "$rc" = 0 ] && _ok "adopt 兼容:只有裸名也能命中 exit 0" || _ng "exit=$rc"
 grep -qE "^-t oldsess[[:space:]]" "$SENT13" && _ok "send-keys 打到裸名 oldsess" || _ng "未命中裸名: $(cat $SENT13)"
 
+# ---- Case 14-17: codex 会话(2026-11-27 codex 融入,真机采样特征)----
+# 真机采样(2026-11-27,tmux 200x50 codex 0.172):
+#   idle 输入框行:「› Ask Codex to do anything」(› 为 U+203A,前后单空格,无输入内容)
+#   busy 状态行:  「• Working (3s • esc to interrupt)」/「(25s ...) · 1 background terminal ...」(秒计数递增)
+#   turn 结束:    「Worked for 30s • 01:59」(非 busy)
+# 互斥性:claude 判据(空 ❯ 框)在 codex pane 上恒 false;codex 判据不要求 ❯。
+CODEX_IDLE_PANE="$T/codex-idle.pane"
+cat > "$CODEX_IDLE_PANE" <<'EOF'
+• Ran for i in 1 2 3; do echo "$i"; done; echo "DONE"
+    DONE
+
+  Worked for 30s • 01:59
+
+› Ask Codex to do anything
+
+  glm/GLM-5.2 medium · ~/Desktop/claude-crew
+  ← for agents · ? for shortcuts
+EOF
+CODEX_BUSY_PANE1="$T/codex-busy1.pane"
+cat > "$CODEX_BUSY_PANE1" <<'EOF'
+• Working (3s • esc to interrupt)
+
+› Ask Codex to do anything
+
+  glm/GLM-5.2 medium · ~/Desktop/claude-crew
+EOF
+CODEX_BUSY_PANE2="$T/codex-busy2.pane"
+cat > "$CODEX_BUSY_PANE2" <<'EOF'
+• Working (25s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close
+
+› Ask Codex to do anything
+
+  glm/GLM-5.2 medium · ~/Desktop/claude-crew
+EOF
+
+echo "--- Case 14: codex idle pane → paneIdle(pane,'codex') true;同 pane 'claude' false ---"
+capcnt14="$T/capcnt14"; : > "$capcnt14"
+idle_codex=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_IDLE_PANE" FAKE_TMUX_CAPCNT="$capcnt14" \
+  node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','codex')))" 2>/dev/null)
+[ "$idle_codex" = "true" ] && _ok "14a codex 判据认 codex idle pane" || _ng "14a got=$idle_codex(期望 true)"
+capcnt14b="$T/capcnt14b"; : > "$capcnt14b"
+idle_claude=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_IDLE_PANE" FAKE_TMUX_CAPCNT="$capcnt14b" \
+  node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','claude')))" 2>/dev/null)
+[ "$idle_claude" = "false" ] && _ok "14b claude 判据不认 codex pane(互斥)" || _ng "14b got=$idle_claude(期望 false)"
+
+echo "--- Case 15: codex busy(Working + 秒计数)→ false;秒变化被 stability 兜住 ---"
+capcnt15="$T/capcnt15"; : > "$capcnt15"
+b1=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_BUSY_PANE1" FAKE_TMUX_PANE2="$CODEX_BUSY_PANE2" FAKE_TMUX_CAPCNT="$capcnt15" \
+  node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','codex')))" 2>/dev/null)
+[ "$b1" = "false" ] && _ok "15a busy(3s)判 false" || _ng "15a got=$b1(期望 false)"
+capcnt15b="$T/capcnt15b"; : > "$capcnt15b"
+b2=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_BUSY_PANE2" FAKE_TMUX_PANE2="$CODEX_BUSY_PANE1" FAKE_TMUX_CAPCNT="$capcnt15b" \
+  node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','codex')))" 2>/dev/null)
+[ "$b2" = "false" ] && _ok "15b busy(25s)判 false" || _ng "15b got=$b2(期望 false)"
+
+echo "--- Case 16: agentOfSession 读 .agent state ---"
+AS_OUT=$(CREW_STATE="$T/empty-state-that-missing" node -e "const {agentOfSession}=require('$WAKE'); process.stdout.write(agentOfSession('nope'))" 2>/dev/null)
+[ "$AS_OUT" = "claude" ] && _ok "16a 无 .agent → claude" || _ng "16a got=$AS_OUT"
+mkdir -p "$T/agent-state"; printf 'codex' > "$T/agent-state/cxsess.agent"
+AS_OUT=$(CREW_STATE="$T/agent-state" node -e "const {agentOfSession}=require('$WAKE'); process.stdout.write(agentOfSession('cxsess'))" 2>/dev/null)
+[ "$AS_OUT" = "codex" ] && _ok "16b .agent=codex → codex" || _ng "16b got=$AS_OUT"
+printf 'claude' > "$T/agent-state/clsess.agent"
+AS_OUT=$(CREW_STATE="$T/agent-state" node -e "const {agentOfSession}=require('$WAKE'); process.stdout.write(agentOfSession('clsess'))" 2>/dev/null)
+[ "$AS_OUT" = "claude" ] && _ok "16c .agent=claude → claude" || _ng "16c got=$AS_OUT"
+
+echo "--- Case 17: wake() 端到端对 codex 会话(自动认 agent + 注字)---"
+mkdir -p "$T/agent-state"; printf 'codex' > "$T/agent-state/cx.agent"
+: > "$T/sent17.log"
+capcnt17="$T/capcnt17"; : > "$capcnt17"
+rc=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_IDLE_PANE" FAKE_TMUX_CAPCNT="$capcnt17" \
+  FAKE_TMUX_SENT="$T/sent17.log" WAKE_PENDING_FILE="$PEND" CREW_STATE="$T/agent-state" \
+  node "$WAKE" cx >/dev/null 2>&1; echo $?)
+[ "$rc" = 0 ] && _ok "17a codex idle 会话 wake exit 0(agentOfSession 自动识别)" || _ng "17a exit=$rc(期望 0)"
+[ -s "$T/sent17.log" ] && _ok "17b nudge 已注入 pane(send-keys 记录非空)" || _ng "17b sent log 空"
+
+
+# ---- Case 18: codex 忙态分钟形态(2026-11-27 评审 Minor 实测:过 60s 变「Working (1m 49s •」)----
+CODEX_BUSY_MIN_PANE="$T/codex-busy-min.pane"
+cat > "$CODEX_BUSY_MIN_PANE" <<'PANE18'
+• Working (1m 49s • esc to interrupt)
+
+› Ask Codex to do anything
+
+  glm/GLM-5.2 medium · ~/Desktop/claude-crew
+PANE18
+capcnt18="$T/capcnt18"; : > "$capcnt18"
+bm=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_BUSY_MIN_PANE" FAKE_TMUX_CAPCNT="$capcnt18" \
+  node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','codex')))" 2>/dev/null)
+[ "$bm" = "false" ] && _ok "18 codex 忙态分钟形态(1m 49s)判 false(不靠稳定性兜底)" || _ng "18 got=$bm(期望 false)"
+
 echo
 echo "=== crew-wake.test.sh: $pass / $total pass, $fail fail ==="
 [ "$fail" -eq 0 ]

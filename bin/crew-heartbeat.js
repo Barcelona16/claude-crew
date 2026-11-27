@@ -80,18 +80,24 @@ function resolveTmux(target, tmuxNames) {
 // pane idle 判据(和 crew-wake.js 完全一致 —— 抄过来别 require,避免耦合)
 // 忙态特征:动作词 + 秒计数(Working/Frolicking/Churning/... + `(Ns · …)`)
 // "Churned for X · done" 是结束标记 · 不是忙态。裸 ✻/✽ 字符不做忙态判据(误命中结束标记)。
-function paneIdle(paneName) {
+// 2026-11-27 codex 分支(与 crew-wake.js 同步):codex 无 ❯ 空框,idle 用
+// 「› Ask Codex to do anything」placeholder;busy 用「Working (Ns」秒计数。
+const CODEX_IDLE_RE_HB = /› Ask Codex to do anything/;
+const CODEX_BUSY_RE_HB = /Working \(\d+m(?:\s+\d+)?s?/;
+function paneIdle(paneName, agent) {
   try {
+    const isCodex = agent === 'codex';
     const cap = () => {
       const r = spawnSync('tmux', ['capture-pane', '-t', paneName, '-p'], { timeout: 2000, encoding: 'utf8' });
       if (r.status !== 0) return null;
       return String(r.stdout || '');
     };
     const bottomOf = (s) => s.split('\n').slice(-20).join('\n');
-    const BUSY_RE = /(Working|Bootstrapping|Frolicking|Crystallizing|Churning|Cerebrating|Thinking|Computing|Cogitating|Ideating|Percolating|Puzzling|Vibing|Simmering|Marinating|Deliberating|Ruminating|Contemplating|Musing|Pondering)…?\s*\([\dhms\s·↓↑a-z\.]*\d/;
+    const BUSY_RE = isCodex ? CODEX_BUSY_RE_HB : /(Working|Bootstrapping|Frolicking|Crystallizing|Churning|Cerebrating|Thinking|Computing|Cogitating|Ideating|Percolating|Puzzling|Vibing|Simmering|Marinating|Deliberating|Ruminating|Contemplating|Musing|Pondering)…?\s*\([\dhms\s·↓↑a-z\.]*\d/;
     const s1 = cap();
     if (s1 === null) return { idle: true, snapshot: '' };
-    if (!/❯[\x20\xa0]*(\n|$)/.test(s1)) return { idle: false, snapshot: s1 };
+    if (isCodex) { if (!CODEX_IDLE_RE_HB.test(s1)) return { idle: false, snapshot: s1 }; }
+    else if (!/❯[\x20\xa0]*(\n|$)/.test(s1)) return { idle: false, snapshot: s1 };
     const b1 = bottomOf(s1);
     if (BUSY_RE.test(b1)) return { idle: false, snapshot: s1 };
     if (/queued messages|Press up to edit/.test(b1)) return { idle: false, snapshot: s1 };
@@ -182,7 +188,11 @@ function sampleAll() {
                 }
               }
               if (lines) {
-                const m = lines.find((l) => /bin\/claude/.test(l));
+                // 2026-11-27 codex 融入:按会话 agent 匹配 bin/claude 或 bin/codex
+                let agent = 'claude';
+                try { agent = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim() === 'codex' ? 'codex' : 'claude'; } catch (_) {}
+                const agentRe = agent === 'codex' ? /bin\/codex/ : /bin\/claude/;
+                const m = lines.find((l) => agentRe.test(l));
                 if (m) claudePid = parseInt(m.trim().split(/\s+/)[0], 10);
               }
             }
@@ -192,7 +202,9 @@ function sampleAll() {
           // tmux 活但 REPL 死 —— 会话僵尸态
           record = { name, ts, tmux: real, tmuxStatus: 'dead-repl', paneIdle: null, ctxPct: null, claudePid: null };
         } else {
-          const { idle, snapshot } = paneIdle(real);
+          let agent = 'claude';
+          try { agent = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim() === 'codex' ? 'codex' : 'claude'; } catch (_) {}
+          const { idle, snapshot } = paneIdle(real, agent);
           record = {
             name, ts, tmux: real, tmuxStatus: 'live',
             paneIdle: idle, ctxPct: extractCtxPct(snapshot), claudePid,

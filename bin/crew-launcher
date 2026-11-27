@@ -304,8 +304,234 @@ build_claude_argv() {
 }
 
 # spawn --name X --mode fg|tmux [...]
+# ── codex agent 分支(2026-11-27)──────────────────────────────────────────
+# CODEX_BIN 解析:CREW_CODEX_BIN 覆盖 > PATH 探测(同 CLAUDE_BIN 逻辑)。
+CODEX_BIN="${CREW_CODEX_BIN:-$(command -v codex 2>/dev/null || echo "")}"
+
+# _crew_lookup_key <alias> — keys.conf 别名→真值(复制 crew.d/models.sh lookup_key 的 awk;
+# launcher 是独立脚本不 source models.sh)。查不到回显别名本身。
+_crew_lookup_key() {
+  local alias="$1"
+  [ -f "$CREW_HOME/keys.conf" ] || { echo "$alias"; return; }
+  local v
+  v=$(awk -F= -v a="$alias" '/^[[:space:]]*#/{next} {k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",k); if(k==a){vv=substr($0,index($0,"=")+1); gsub(/^[[:space:]]+|[[:space:]]+$/,"",vv); print vv; exit}}' "$CREW_HOME/keys.conf")
+  [ -n "$v" ] && echo "$v" || echo "$alias"
+}
+
+# codex_sid_ok <sid> — session_index.jsonl 里有没有该 thread id 行(CODEX_HOME 可覆写测试)。
+codex_sid_ok() {
+  local sid="$1"
+  local idx="${CODEX_HOME:-$HOME/.codex}/session_index.jsonl"
+  [ -s "$idx" ] || return 1
+  grep -q "\"id\":\"$sid\"" "$idx" 2>/dev/null || grep -q "\"id\": \"$sid\"" "$idx" 2>/dev/null
+}
+
+# codex_backfill_sid <dir> — 尽力回填(spec 5.2 第 5 条,用户拍板 2026-11-27):
+# 扫 session_index 最新 20 行 → 找该 thread 的 rollout 文件 → payload.cwd == 本会话 dir
+# 且 mtime 晚于回填窗口(now-86400)→ 唯一命中输出 id,否则空(stdout)。
+# 多命中 warn 到 stderr(同 dir 双 codex 会话歧义,宁可新会话不接错历史)。
+codex_backfill_sid() {
+  local dir="$1"
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  local idx="$codex_home/session_index.jsonl"
+  [ -s "$idx" ] || return 0
+  local window=$(($(date +%s) - 86400))
+  local hits
+  hits=$(IDX="$idx" RH="$codex_home" WANT_CWD="$dir" WIN="$window" node -e '
+    const fs=require("fs");
+    let lines=[];
+    try { lines=fs.readFileSync(process.env.IDX,"utf8").split("\n").filter(Boolean); } catch(e) { process.exit(0); }
+    const ids=[];
+    for (let i=lines.length-1; i>=0 && ids.length<20; i--) {
+      try { const j=JSON.parse(lines[i]); if (j && j.id) ids.push(j.id); } catch(e) {}
+    }
+    // rollout 目录遍历:sessions/YYYY/MM/DD/(execFileSync 不走 shell,glob 不展开,2026-11-27 修)
+    let rollouts=[];
+    try {
+      const years=fs.readdirSync(process.env.RH+"/sessions");
+      for (const y of years) for (const m of fs.readdirSync(process.env.RH+"/sessions/"+y))
+        for (const d of fs.readdirSync(process.env.RH+"/sessions/"+y+"/"+m))
+          for (const f of fs.readdirSync(process.env.RH+"/sessions/"+y+"/"+m+"/"+d))
+            rollouts.push(process.env.RH+"/sessions/"+y+"/"+m+"/"+d+"/"+f);
+    } catch(e) {}
+    const hits=[];
+    for (const id of ids) {
+      const f=rollouts.find(r => r.endsWith("-"+id+".jsonl"));
+      if (!f) continue;
+      let cwd="";
+      try {
+        const first=fs.readFileSync(f,"utf8").split("\n",1)[0];
+        cwd=(JSON.parse(first).payload||{}).cwd||"";
+      } catch(e) {}
+      if (cwd !== process.env.WANT_CWD) continue;
+      let mt=0;
+      try { mt=fs.statSync(f).mtimeMs/1000; } catch(e) {}
+      if (mt <= Number(process.env.WIN)) continue;
+      hits.push(id);
+    }
+    if (hits.length===1) process.stdout.write(hits[0]);
+    else if (hits.length>1) process.stderr.write("[crew-launcher] codex 回填歧义:同目录命中 "+hits.length+" 个 thread("+hits.join(",")+"),宁可新会话不接错历史\n");
+  ' 2>&1)
+  # 2026-11-27 评审 Important 修:原 2>/dev/null 把【多命中歧义 warn】吞掉 → spec §7 承诺的
+  # 诊断是死代码。歧义 warn 写 stderr、命中值走 stdout,2>&1 合流后由调用方按"含 [crew-launcher]
+  # 前缀 → 是 warn"分流到真 stderr,stdout 只留纯命中值。
+  if printf '%s' "$hits" | grep -q "^\[crew-launcher\]"; then
+    printf '%s\n' "$hits" >&2
+    return 0
+  fi
+  [ -n "$hits" ] && { printf '%s' "$hits"; return 0; }
+  return 0
+}
+
+# build_codex_argv <name> <fresh> <cwd> — 输出逐行 argv(同 build_claude_argv 契约)。
+# 顺序(spec 5.2):二进制由 AGENT_BIN 位承载;[-c model=<selector>];[resume <sid>];
+# [--dangerously-bypass-approvals-and-sandbox];绝不包含 --model/--resume/--session-id/
+# --name/--settings/--append-system-prompt(claude harness 专属)。
+build_codex_argv() {
+  local name="$1" fresh="$2" cwd="${3:-$PWD}"
+  local -a argv=()
+  # model selector:BACKEND 有值时 -c + model=<selector>(含空格的 selector 不断行,
+  # launcher 文件用 %q 逐 token quote;逗号串是 CCR 2 时代形态,拒起)
+  local backend
+  backend=$("$CS" get "$name" backend 2>/dev/null || echo "")
+  case "$backend" in
+    *,*)
+      echo "[crew-launcher] backend '$backend' 是逗号串(CCR 2 时代形态),codex 走网关全名(如 glm/GLM-5.2),拒起" >&2
+      return 1 ;;
+  esac
+  if [ -n "$backend" ]; then
+    argv+=( -c )
+    argv+=( "model=$backend" )
+  fi
+  # resume/sid:state.sid 存在且 session_index 认 → resume;死指 → 归档 prev_sid + 裸起;
+  # 无 sid → 尽力回填(spec 5.2-5,唯一命中才 resume)。
+  # 2026-11-27 评审 Important 修:--fresh 语义 = 归档老 sid + 全新会话,跳过回填
+  # (原实现 fresh 只跳过读 sid 却落进回填,把 24h 内同 cwd 老 thread 接回来 → 用户无法起新会话)。
+  local sid=""
+  if [ "$fresh" = "1" ]; then
+    local old_sid
+    old_sid=$("$CS" get "$name" sid 2>/dev/null || true)
+    [ -n "$old_sid" ] && "$CS" set "$name" prev_sid "$old_sid" >/dev/null 2>&1 || true
+    "$CS" del "$name" sid >/dev/null 2>&1 || true
+    echo "[crew-launcher] codex --fresh:老 sid 归档 prev_sid,全新会话(跳过回填)" >&2
+  elif [ -n "$sid" ] ; then :; fi
+  [ "$fresh" != "1" ] && sid=$("$CS" get "$name" sid 2>/dev/null || true)
+  if [ -n "$sid" ]; then
+    if codex_sid_ok "$sid"; then
+      argv+=( resume "$sid" )
+    else
+      echo "[crew-launcher] codex sid '$sid' 不在 session_index(已删/未落盘),判定死指 → 归档 prev_sid 裸起新会话" >&2
+      "$CS" set "$name" prev_sid "$sid" >/dev/null 2>&1 || true
+      "$CS" del "$name" sid >/dev/null 2>&1 || true
+    fi
+  elif [ "$fresh" != "1" ]; then
+    local bf
+    bf=$(codex_backfill_sid "$cwd")
+    if [ -n "$bf" ]; then
+      echo "[crew-launcher] codex 回填:唯一命中 thread '$bf'(cwd=$cwd 匹配 + 窗口内)→ resume" >&2
+      "$CS" set "$name" sid "$bf" >/dev/null
+      argv+=( resume "$bf" )
+    fi
+    # 零命中/多命中:裸起,不写 sid(新 thread id 由 codex 首 turn 落盘,下次回填)
+  fi
+  # 审批姿态(用户拍板 2026-11-27):默认 bypass 对齐 claude 全自动;CREW_CODEX_NO_BYPASS=1 逃生阀
+  [ -z "${CREW_CODEX_NO_BYPASS:-}" ] && argv+=( --dangerously-bypass-approvals-and-sandbox )
+  for a in "${argv[@]}"; do printf '%s\n' "$a"; done
+}
+
+# cmd_spawn_codex <name> <mode> <fresh> <task> <dir> — codex 版 spawn 主流程。
+# 与 claude 共用:state 记忆(dir/notmux/fgpid)、crew-tmux ensure/run/task 灌入、
+# C4 防线(600+self-unlink)、gen_uuid 不需要(codex 不用 --session-id)。
+cmd_spawn_codex() {
+  local name="$1" mode="$2" fresh="$3" task="$4" dir="$5"
+  if [ -z "$CODEX_BIN" ] || [ ! -e "$CODEX_BIN" ]; then
+    echo "[crew-launcher] codex 二进制未找到(PATH 无 codex 且未设 CREW_CODEX_BIN)" >&2
+    return 1
+  fi
+  # dir 回写 state(同 claude 路径语义)
+  [ -n "$dir" ] && "$CS" set "$name" dir "$dir" >/dev/null 2>&1 || true
+  # cwd:显式 --dir > state.dir > $PWD
+  local _cwd="$dir"
+  [ -z "$_cwd" ] && _cwd=$("$CS" get "$name" dir 2>/dev/null || echo "")
+  [ -z "$_cwd" ] && _cwd="$PWD"
+  local argv_lines
+  argv_lines=$(build_codex_argv "$name" "$fresh" "$_cwd") || return 1
+  # env 注入:CREW_API_KEY(key 别名真值)/CREW_SESSION/CREW_HOME/CREW_STATE/CREW_MODEL
+  local envp=""
+  local key_alias
+  key_alias=$("$CS" get "$name" key 2>/dev/null || echo "")
+  [ -z "$key_alias" ] && key_alias="personal"
+  local key_val
+  key_val=$(_crew_lookup_key "$key_alias")
+  [ "$key_val" = "personal" ] && key_val=$(_crew_lookup_key "$(awk -F= '/^[[:space:]]*#/{next} /=/{gsub(/^[[:space:]]+|[[:space:]]+$/,"",$1); if($1){print $1; exit}}' "$CREW_HOME/keys.conf" 2>/dev/null)")
+  [ -n "$key_val" ] && envp+=" CREW_API_KEY=$(printf %q "$key_val")"
+  envp+=" CREW_SESSION=$(printf %q "$name") CREW_HOME=$(printf %q "$CREW_HOME") CREW_STATE=$(printf %q "$CREW_STATE")"
+  local _sess_backend
+  _sess_backend=$("$CS" get "$name" backend 2>/dev/null || echo "")
+  [ -n "$_sess_backend" ] && envp+=" CREW_MODEL=$(printf %q "$_sess_backend")"
+  # 拼完整命令(同 claude:C4 防线 600+self-unlink)
+  local launcher="/tmp/crew-launch-$name.sh"
+  {
+    echo "#!/bin/bash"
+    echo "# generated by crew-launcher for '$name' mode=$mode agent=codex"
+    if [ -z "${CREW_LAUNCHER_KEEP:-}" ]; then
+      echo 'rm -f "$0" 2>/dev/null || true'
+    fi
+    echo "export PATH=/work/node20/bin:\$PATH LANG=C.UTF-8 LC_ALL=C.UTF-8 IS_SANDBOX=1"
+    [ -n "$dir" ] && printf 'cd %s || { echo "[crew] cannot cd to %s" >&2; exit 1; }\n' "$(printf %q "$dir")" "$(printf %q "$dir")"
+    printf 'exec env%s "%s"' "$envp" "$CODEX_BIN"
+    while IFS= read -r a; do
+      [ -n "$a" ] && printf ' %s' "$(printf %q "$a")"
+    done <<< "$argv_lines"
+    echo
+  } > "$launcher"
+  chmod 600 "$launcher"
+  # mode 分派(同 claude 三模式语义,略去 use-current-tmux 的 pinned 逻辑?不——完全同构,复用)
+  case "$mode" in
+    fg)
+      "$CS" set "$name" notmux "1" >/dev/null
+      "$CS" set "$name" fgpid "$$" >/dev/null
+      exec bash "$launcher"
+      ;;
+    use-current-tmux)
+      if [ -z "${TMUX:-}" ]; then
+        echo "[crew-launcher] --mode use-current-tmux 需要在 tmux pane 里跑(当前 \$TMUX 未设),回落 fg 模式" >&2
+        "$CS" set "$name" notmux "1" >/dev/null
+        exec bash "$launcher"
+      fi
+      local _cur_sess
+      _cur_sess=$(tmux display-message -p '#S' 2>/dev/null)
+      if [ -n "$_cur_sess" ]; then
+        "$CS" set "$name" tmuxname "$_cur_sess" >/dev/null
+        "$CS" set "$name" tmux "$_cur_sess" >/dev/null
+      fi
+      "$CS" set "$name" notmux "0" >/dev/null
+      echo "[crew-launcher] '$name' mode=use-current-tmux ready (pane=$_cur_sess, launcher=$launcher, agent=codex)"
+      exec bash "$launcher"
+      ;;
+    tmux)
+      "$CS" set "$name" notmux "0" >/dev/null
+      "$CT" ensure "$name" || { echo "[crew-launcher] ensure tmux 失败" >&2; return 1; }
+      local resolved
+      resolved=$("$CT" resolve "$name")
+      for i in $(seq 1 20); do
+        timeout 3 tmux capture-pane -t "$resolved" -p 2>/dev/null | grep -qE '\$|#|❯|╭|╰' && break
+        sleep 0.15
+      done
+      "$CT" run "$name" "$launcher"
+      if [ -n "$task" ]; then
+        sleep 2
+        timeout 3 tmux send-keys -t "$resolved" -l "$task"
+        sleep 0.3
+        timeout 3 tmux send-keys -t "$resolved" Enter
+      fi
+      echo "[crew-launcher] '$name' mode=tmux ready (tmux=$resolved, launcher=$launcher, agent=codex)"
+      ;;
+  esac
+}
+
 cmd_spawn() {
-  local name="" mode="" fresh=0 task="" dir="" model_arg="" key_arg=""
+  local name="" mode="" fresh=0 task="" dir="" model_arg="" key_arg="" agent_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="$2"; shift 2 ;;
@@ -319,6 +545,8 @@ cmd_spawn() {
       # 立即写会话 state,让下面 load_backend_conf 读 state.backend 时是新值。
       --model) model_arg="$2"; shift 2 ;;
       --key) key_arg="$2"; shift 2 ;;
+      # 2026-11-27 codex 融入:--agent claude|codex(缺省读 state.agent,再缺省 claude)
+      --agent) agent_arg="$2"; shift 2 ;;
       *) shift ;;
     esac
   done
@@ -326,8 +554,37 @@ cmd_spawn() {
   case "$mode" in fg|tmux|use-current-tmux) : ;; *) echo "[crew-launcher] mode 必须 fg / tmux / use-current-tmux" >&2; usage ;; esac
 
   # --model/--key 先写会话 state(与 crew 主脚本 1037-1038 行同语义),再交给 load_backend_conf
+  # 2026-11-27 评审 Minor 修:agent 白名单 fail-loud(拼错 --agent coedx 原会静默回落 claude,
+  # 走错链路);逗号串毒值在【写 state 前】拒(原先写后拒,会话永久拒起需手清 state)。
+  case "${agent_arg:-}" in
+    ''|claude|codex) : ;;
+    *) echo "[crew-launcher] --agent 只接受 claude|codex(得到 '$agent_arg'),拒起" >&2; return 1 ;;
+  esac
+  local _pre_agent="${agent_arg:-}"
+  [ -z "$_pre_agent" ] && _pre_agent=$("$CS" get "$name" agent 2>/dev/null || echo "claude")
+  if [ "$_pre_agent" = "codex" ]; then
+    case "${model_arg:-}" in
+      *,*)
+        echo "[crew-launcher] --model '$model_arg' 是逗号串(CCR 2 时代形态),codex 走网关全名(如 glm/GLM-5.2),拒起(未写入 state)" >&2
+        return 1 ;;
+    esac
+  fi
   [ -n "$model_arg" ] && "$CS" set "$name" backend "$model_arg" >/dev/null
   [ -n "$key_arg" ]   && "$CS" set "$name" key     "$key_arg"   >/dev/null
+  [ -n "$agent_arg" ] && "$CS" set "$name" agent   "$agent_arg" >/dev/null
+
+  # ── 2026-11-27 codex 分支(claude 路径零改动的单向分流)──────────────────
+  # 读 agent:--agent 显式 > state.agent > claude。codex 全程不碰:
+  #   load_backend_conf(CCR provider map 守卫是 Anthropic-wire 专属)/policy/onboarding/
+  #   comm-protocol/settings(crew hooks)/model-windows —— 这些全是 claude harness 概念。
+  local spawn_agent="${agent_arg:-}"
+  [ -z "$spawn_agent" ] && spawn_agent=$("$CS" get "$name" agent 2>/dev/null || echo "claude")
+  if [ "$spawn_agent" = "codex" ]; then
+    # 逗号串守卫已前移到写 state 之前(2026-11-27 评审:写后拒会留毒值),此处直接分流
+    cmd_spawn_codex "$name" "$mode" "$fresh" "$task" "$dir"
+    return $?
+  fi
+  # ── claude 路径(以下保持原样,一字不动)────────────────────────────────
 
   # 加载 backend
   load_backend_conf "$name" || return 1

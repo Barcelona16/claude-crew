@@ -210,6 +210,17 @@ n=$(wc -l < "$audit" 2>/dev/null | tr -d ' ' || echo 0)
 grep -q "\"field\":\"backend\"" "$audit" && _ok "审计含 field=backend" || _ng "field 缺" ""
 grep -q "\"name\":\"beta\"" "$audit" && _ok "审计含 name=beta" || _ng "name 缺" ""
 
+echo "--- Case 27: agent 字段(claude|codex)— 2026-11-27 codex 融入 ---"
+setup
+"$BIN" set alpha agent codex >/dev/null
+[ "$("$BIN" get alpha agent)" = "codex" ] && _ok "agent set/get=codex" || _ng "agent get 值错" "$("$BIN" get alpha agent)"
+"$BIN" has alpha agent 2>/dev/null && _ok "agent has rc0" || _ng "agent has 未 rc0" ""
+"$BIN" set alpha agent claude >/dev/null
+[ "$("$BIN" get alpha agent)" = "claude" ] && _ok "agent 可改回 claude" || _ng "agent 改回失败" ""
+"$BIN" del alpha agent >/dev/null
+"$BIN" has alpha agent 2>/dev/null && _ng "agent del 未生效" "" || _ok "agent del 生效"
+"$BIN" get gamma agent >/dev/null 2>&1 && _ng "未写 agent 的会话 get 应 rc1" "" || _ok "未写 agent get rc1(缺省语义在读方)"
+
 # 复原免影响后续
 export HOME="${HOME_ORIG:-/root}"
 unset CREW_HOME HOME_ORIG

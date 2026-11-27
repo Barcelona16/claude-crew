@@ -10,7 +10,7 @@ cmd_ls() {
   # 2026-08-31 perf:两遍式 —— 第一遍纯 bash/proc 收集每会话 name/sid/backend(真模型)/dir/tmuxname
   # 到数组;然后【一次】node --batch 解析所有会话的 model/key(原来每会话 spawn 一次 node ≈占 ls
   # 耗时一半);第二遍打印。用 `< <(...)` 让循环在主 shell 跑(避免 `list | while` 的 subshell 吞数组)。
-  local -a NAMES=() SIDS=() BACKENDS=() DIRS=() TMUXNS=()
+  local -a NAMES=() SIDS=() BACKENDS=() DIRS=() TMUXNS=() AGENTS=()
   local name rest
   while IFS=$'\t' read -r name rest; do
     [ -z "$name" ] && continue
@@ -24,13 +24,15 @@ cmd_ls() {
     elif echo "$live_sessions" | grep -qFx "$name"; then tmuxname="$name"
     elif echo "$live_sessions" | grep -qFx "crew-$name"; then tmuxname="crew-$name"
     fi
+    # 2026-11-27 codex 融入:agent 类型(codex 会话徽章 + real_model 按分支抠)
+    local agent; agent=$(agent_of "$name" 2>/dev/null || echo claude)
     dir=""
     # tmux live 时从 /proc 抠真 --model + 真 cwd(见前注)
     if [ -n "$tmuxname" ] && echo "$live_sessions" | grep -qFx "$tmuxname"; then
       local pane_pid
       pane_pid=$(tmux list-panes -t "$tmuxname" -F '#{pane_pid}' 2>/dev/null | head -1)
       if [ -n "$pane_pid" ]; then
-        claude_pid=$(claude_pid_of "$pane_pid")
+        claude_pid=$(agent_pid_of "$pane_pid" "$agent")
       fi
       if [ -n "$claude_pid" ]; then
         # bash 3.2 + set -u 坑:local 多变量声明不赋值 = unbound(macOS 分支不赋 real_cwd
@@ -39,7 +41,12 @@ cmd_ls() {
         local real_model="" real_cwd=""
         # 2026-10-20:macOS 无 /proc,用 ps 抠 cmdline(空格分隔,--model 在 argv 里);
         # Linux 保留 /proc 原路径(cmdline \0 分隔更稳,ps 也行但保旧路径不动)。
-        if [ -r "/proc/$claude_pid/cmdline" ]; then
+        # 2026-11-27 codex 分支:argv 是 `-c model=<selector>`(TOML 值),不是 --model <值>。
+        if [ "$agent" = "codex" ]; then
+          local _clcmd=""
+          _clcmd=$(ps -o command= -p "$claude_pid" 2>/dev/null || true)
+          real_model=$(printf '%s\n' "$_clcmd" | awk '{for(i=1;i<NF;i++) if($i=="-c" && $(i+1)~/^model=/){print substr($(i+1),7); exit}}')
+        elif [ -r "/proc/$claude_pid/cmdline" ]; then
           real_model=$(cat "/proc/$claude_pid/cmdline" 2>/dev/null | tr '\0' '\n' | awk '/^--model$/{getline; print; exit}')
           real_cwd=$(readlink "/proc/$claude_pid/cwd" 2>/dev/null)
         else
@@ -62,7 +69,7 @@ cmd_ls() {
         [ -n "$reg_dir" ] && dir="$reg_dir"
       fi
     fi
-    NAMES+=("$name"); SIDS+=("$sid"); BACKENDS+=("$backend"); DIRS+=("$dir"); TMUXNS+=("$tmuxname")
+    NAMES+=("$name"); SIDS+=("$sid"); BACKENDS+=("$backend"); DIRS+=("$dir"); TMUXNS+=("$tmuxname"); AGENTS+=("$agent")
   done < <("$CS" list 2>/dev/null)
 
   # 一次批量 keyresolve:喂 name<TAB>backend,拿回 name<TAB>model<TAB>key。存进两个"并行数组"式查表。
@@ -87,7 +94,7 @@ cmd_ls() {
   [ "$json_out" -eq 1 ] && printf '['
   for i in "${!NAMES[@]}"; do
     name="${NAMES[$i]}"
-    local sid="${SIDS[$i]}" backend="${BACKENDS[$i]}" dir="${DIRS[$i]}" tmuxname="${TMUXNS[$i]}" key=""
+    local sid="${SIDS[$i]}" backend="${BACKENDS[$i]}" dir="${DIRS[$i]}" tmuxname="${TMUXNS[$i]}" agent="${AGENTS[$i]}" key=""
     # 查表字符串(换行分隔 name<TAB>value);awk 精确匹配 name 列取第二列
     local m_kr k_kr
     m_kr=$(printf '%s' "$KR_MODEL" | awk -F'\t' -v n="$name" '$1==n{print $2; exit}')
@@ -106,11 +113,12 @@ cmd_ls() {
       # 逐字段 JSON 转义(反斜杠与双引号),输出 {name,status,model,key,dir} 数组
       _crew_json_esc() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s' "$s"; }
       [ "$json_first" -eq 1 ] && json_first=0 || printf ','
-      printf '{"name":"%s","status":"%s","model":"%s","key":"%s","dir":"%s"}' \
+      printf '{"name":"%s","status":"%s","model":"%s","key":"%s","dir":"%s","agent":"%s"}' \
         "$(_crew_json_esc "$name")" "$(_crew_json_esc "$status")" "$(_crew_json_esc "$backend")" \
-        "$(_crew_json_esc "$key")" "$(_crew_json_esc "$dir")"
+        "$(_crew_json_esc "$key")" "$(_crew_json_esc "$dir")" "$(_crew_json_esc "$agent")"
     else
-      printf '  %-20s %-9s %-56s %-10s %-30s\n' "$name" "$status" "$backend" "$key" "$dir"
+      # 2026-11-27:codex 会话 NAME 列加 [codex] 徽章(claude 不加,列表保持干净)
+      printf '  %-20s %-9s %-56s %-10s %-30s\n' "${name}$([ "$agent" = codex ] && printf ' [codex]')" "$status" "$backend" "$key" "$dir"
     fi
   done
   [ "$json_out" -eq 1 ] && printf ']\n'

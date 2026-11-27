@@ -88,6 +88,7 @@ FRESH=0
 SAFE=0
 USE_CUR_TMUX=0  # 2026-08-31 audit-crew P2-b:--use-current-tmux flag
 PICK=0          # 2026-08-31:--pick 强制弹交互菜单(即使已传 --model/--key)
+AGENT=""        # 2026-11-27:--agent claude|codex(codex 融入);空=不覆盖,由 state/缺省 claude 定
 DIR=""          # 2026-08-31:默认空 = "未显式传 --dir"(区分于 "传了 = $PWD")。cmd_spawn
                 # 里按 显式--dir > registry反查 > $PWD 解析真实工作目录。
 # 2026-08-31:全程扫描 flags(与 v1 一致)——flag 可出现在会话名之后,如 `crew t1 --model X`。
@@ -98,6 +99,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --model) BACKEND="$2"; shift 2 ;;
     --key) KEY="$2"; shift 2 ;;
+    --agent) AGENT="$2"; shift 2 ;;
     --policy) POLICY="$2"; shift 2 ;;
     --tmux) NO_TMUX=0; shift ;;
     --no-tmux) NO_TMUX=1; shift ;;

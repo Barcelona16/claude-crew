@@ -113,10 +113,35 @@ cmd_resume_prev() {
   log "'$name' sid 换回 prev_sid=$prev(原 sid $cur 存进 prev_sid,可再 resume-prev 换回)。crew $name 重起即 resume 老历史"
 }
 
+# codex_switch_pick <name> — codex 会话的 switch 菜单(spec 5.4):
+# 跳过 key 选择(网关对所有入站 key 全透明),模型列表走 _codex_gateway_models
+# (网关 :8788/v1/models 实时 → catalog slug 回落);**不经过** resolve_picked_model /
+# ensure_model_in_ccr / CCR provider map(那是 claude 的 Anthropic-wire 落地链)。
+# 选中写 BACKEND,KEY 不动,走 cmd_spawn live 换模型重启(resume sid 保历史)。
+codex_switch_pick() {
+  local name="$1"
+  local cur_be
+  cur_be=$("$CS" get "$name" backend 2>/dev/null || echo "")
+  local model_opts
+  model_opts=$(_codex_gateway_models)
+  [ -z "$model_opts" ] && { log "codex 无可用模型(网关 :8788 不可达且无 catalog);保持原模型"; return 0; }
+  local picked
+  picked=$(printf '%s\n' "$model_opts" | _pick_one "选模型 ($name, 当前: ${cur_be:-无})" "$cur_be")
+  [ -z "$picked" ] && { log "未选择,保持原模型"; return 0; }
+  BACKEND="$picked"
+  log "codex switch '$name' → model=$BACKEND(免 key,网关直连)"
+  cmd_spawn "$name"
+}
+
 cmd_switch() {
   local name="$1"
   [ -z "$name" ] && die "usage: crew switch <会话>"
   [ -t 0 ] || die "crew switch 需交互终端;非交互请用: crew $name --key <K> --model <M>"
+  # 2026-11-27 codex 分支:免 key、网关直连菜单、不触碰 CCR 落地链
+  if [ "$(agent_of "$name" 2>/dev/null || echo claude)" = "codex" ]; then
+    codex_switch_pick "$name"
+    return $?
+  fi
   local cur_key cur_be picked_key picked_be
   cur_key=$("$CS" get "$name" key 2>/dev/null || echo "")
   cur_be=$("$CS" get "$name" backend 2>/dev/null || echo "")
@@ -401,13 +426,14 @@ cmd_spawn() {
     local existing
     existing=$("$CT" resolve "$name" 2>/dev/null || true)
     if [ -n "$existing" ] && "$CT" list 2>/dev/null | grep -qFx "$existing"; then
-      # 2026-09-01:空壳检查 —— tmux 会话在,但 pane 里没有 claude 进程(claude 崩了/退了,只剩
+      # 2026-09-01:空壳检查 —— tmux 会话在,但 pane 里没有 agent 进程(claude/codex 崩了/退了,只剩
       # tmux 壳)= 不算真 live。此时不该 attach 空壳(会 attach 到一个 bash shell,bootstrap 还会
-      # 踩嵌套 attach rc=1),应 kill 空壳后往下 spawn 重起。复用 cmd_ls 的 pane_pid→claude_pid 查法。
+      # 踩嵌套 attach rc=1),应 kill 空壳后往下 spawn 重起。复用 cmd_ls 的 pane_pid→agent_pid 查法。
+      # 2026-11-27 codex 融入:探测按 agent 分支(活 codex 被误判空壳 → kill 重启的坑,spec §5.5)
       local _pane_pid _claude_pid=""
       _pane_pid=$(tmux list-panes -t "$existing" -F '#{pane_pid}' 2>/dev/null | head -1)
       if [ -n "$_pane_pid" ]; then
-        _claude_pid=$(claude_pid_of "$_pane_pid")
+        _claude_pid=$(agent_pid_of "$_pane_pid" "$(agent_of "$name")")
       fi
       if [ -z "$_claude_pid" ]; then
         log "'$name' 的 tmux ($existing) 是空壳(无 claude 进程)→ kill 后重起(--resume 保历史)"
@@ -495,9 +521,15 @@ cmd_spawn() {
   local -a extra_args=()
   [ "$FRESH" = 1 ] && extra_args+=(--fresh)
   [ -n "$task" ] && extra_args+=(--task "$task")
+  # 2026-11-27 codex 融入:--agent 显式传入 → 写 state + 透传 launcher(codex 分流靠它)
+  if [ -n "${AGENT:-}" ]; then
+    "$CS" set "$name" agent "$AGENT" >/dev/null
+    extra_args+=(--agent "$AGENT")
+  fi
 
   # 2026-09-02:起会话前预信任 cwd,免 claude 弹 trust dialog 卡住(detached tmux 无人回车→空壳循环)
-  _trust_dir "$session_dir"
+  # codex 会话:--dangerously-bypass-approvals-and-sandbox 自带免确认,无需预信任(2026-11-27)
+  [ "$(agent_of "$name" 2>/dev/null || echo claude)" = "claude" ] && _trust_dir "$session_dir"
 
   "$CL" spawn --name "$name" --mode "$mode" --dir "$session_dir" "${extra_args[@]}"
   local _spawn_rc=$?

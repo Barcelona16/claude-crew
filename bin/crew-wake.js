@@ -62,20 +62,42 @@ function tmuxExactName(target) {
 //      上轮 "Churned for X · done" 的结束标记 · 不是忙态)。
 //   ③ pane 底部 20 行不含 "queued messages" / "Press up to edit"(TUI 排队标记同样在底部状态行)
 //   ④ 底部 20 行 700ms 间隔两次快照一致(活 spinner 秒计数会变,静态摘要不动)
-function paneIdle(paneName) {
+//
+// 2026-11-27 codex 分支(builder check P0-1 实测):codex TUI 无 Claude 的 ❯ 空框,
+// 现有判据恒 false → nudge 永卡 pending。真机采样(2026-11-27,tmux 200x50,codex 0.172):
+//   idle:行「› Ask Codex to do anything」(U+203A,输入框空;有输入时该行变成用户文本)
+//   busy:「• Working (Ns • esc to interrupt)」(秒计数递增,stability 兜变化)
+//   turn 结束:「Worked for 30s • 01:59」(非 busy —— Worked 不是 Working)
+// paneIdle(paneName, agent):agent 缺省 claude(旧调用点兼容)。
+const CODEX_IDLE_RE = /› Ask Codex to do anything/;
+const CODEX_BUSY_RE = /Working \(\d+m(?:\s+\d+)?s?/;
+const CLAUDE_BUSY_RE = /(Working|Bootstrapping|Frolicking|Crystallizing|Churning|Cerebrating|Thinking|Computing|Cogitating|Ideating|Percolating|Puzzling|Vibing|Simmering|Marinating|Deliberating|Ruminating|Contemplating|Musing|Pondering)…?\s*\([\dhms\s·↓↑a-z\.]*\d/;
+function agentOfSession(session) {
   try {
+    const fs = require('fs');
+    const st = process.env.CREW_STATE || path.join(process.env.HOME || '/tmp', '.local/share/claude-crew');
+    const v = fs.readFileSync(path.join(st, session + '.agent'), 'utf8').trim();
+    return v === 'codex' ? 'codex' : 'claude';
+  } catch (_) { return 'claude'; }
+}
+function paneIdle(paneName, agent) {
+  try {
+    const isCodex = agent === 'codex';
     const cap = () => {
       const r = spawnSync('tmux', ['capture-pane', '-t', paneName, '-p'], { timeout: 2000, encoding: 'utf8' });
       if (r.status !== 0) return null;
       return String(r.stdout || '');
     };
     const bottomOf = (s) => s.split('\n').slice(-20).join('\n');
-    // Claude Code 活 spinner:动作词 + 秒计数(Working/Frolicking/Churning/... + `(Ns` 或 `(Nm Xs`)
-    // 反面:"Churned for X · done" 是结束标记 · 不是忙态。
-    const BUSY_RE = /(Working|Bootstrapping|Frolicking|Crystallizing|Churning|Cerebrating|Thinking|Computing|Cogitating|Ideating|Percolating|Puzzling|Vibing|Simmering|Marinating|Deliberating|Ruminating|Contemplating|Musing|Pondering)…?\s*\([\dhms\s·↓↑a-z\.]*\d/;
+    const BUSY_RE = isCodex ? CODEX_BUSY_RE : CLAUDE_BUSY_RE;
     const s1 = cap();
     if (s1 === null) return true;
-    if (!/❯[\x20\xa0]*(\n|$)/.test(s1)) return false;
+    // ① 空输入框:claude 用 ❯ 空框;codex 用 placeholder 原文(有输入即消失 → 忙态不插字)
+    if (isCodex) {
+      if (!CODEX_IDLE_RE.test(s1)) return false;
+    } else {
+      if (!/❯[\x20\xa0]*(\n|$)/.test(s1)) return false;
+    }
     const b1 = bottomOf(s1);
     if (BUSY_RE.test(b1)) return false;
     if (/queued messages|Press up to edit/.test(b1)) return false;
@@ -143,7 +165,7 @@ function flushOne(item) {
   const r = tmuxExactName(item.session);
   if (r.tmuxDead) return false;      // tmux 挂了,下轮再试
   if (!r.name) return 'dead';         // 会话没了,条目作废
-  if (!paneIdle(r.name)) return false;
+  if (!paneIdle(r.name, agentOfSession(item.session))) return false;
   try { sendKeysDouble(r.name, item.note); return true; } catch (_) { return false; }
 }
 
@@ -157,7 +179,8 @@ function wake(session, opts) {
   if (!r.name) return { code: 1, real: null };
   const note = opts.note || drainNudge(target);
   // 非 idle 不硬 nudge(拼进输入框/被吞,串台根因),落 pending 队列;绝不找下家 pane。
-  if (!paneIdle(r.name)) {
+  // 2026-11-27:agentOfSession 决定 idle 判据分支(codex 用 placeholder 特征,claude 用 ❯)
+  if (!paneIdle(r.name, agentOfSession(target))) {
     if (!opts.noQueue) queuePendingNudge(target, note, opts.ts);
     return { code: 2, real: r.name };
   }
@@ -172,6 +195,7 @@ function wake(session, opts) {
 module.exports = {
   wake, drainNudge, tmuxExactName, paneIdle, sendKeysDouble,
   queuePendingNudge, takePendingNudges, savePendingNudges, flushOne,
+  agentOfSession,
   PENDING_FILE,
 };
 

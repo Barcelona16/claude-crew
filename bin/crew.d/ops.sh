@@ -219,6 +219,35 @@ sys.exit(0 if 'apiKeyHelper' in d else 1)" 2>/dev/null; then
   fi
 
   [ -n "$DOCTOR_FIXED" ] && echo "本次 --fix 已自动修复: $DOCTOR_FIXED"
+
+  # 2026-11-27 codex 融入:codex 会话存在时才进节;只报告不自动修(对齐配置类原则)。
+  # 三项:bin 存在 / config.toml 可解析(python3 tomllib)/ 网关 :8788 health。
+  # 测试钩子:CREW_CODEX_BIN(假 bin 路径)/ CODEX_HOME(假 config);CREW_PROXY_PORT 覆写网关口。
+  if grep -qs '^codex$' "$CREW_STATE"/*.agent 2>/dev/null; then
+    echo "== codex =="
+    local codex_bin="${CREW_CODEX_BIN:-$(command -v codex 2>/dev/null || echo '')}"
+    if [ -n "$codex_bin" ] && { [ -x "$codex_bin" ] || command -v "$codex_bin" >/dev/null 2>&1; }; then
+      echo "  ✓ codex bin: $codex_bin"
+    else
+      echo "  ✗ codex bin 未找到(PATH 无 codex 且 CREW_CODEX_BIN 未设/指向不存在)—— codex 会话起不来"
+    fi
+    local codex_home="${CODEX_HOME:-$HOME/.codex}"
+    if [ -f "$codex_home/config.toml" ]; then
+      if python3 -c "import tomllib,sys; tomllib.load(open(sys.argv[1],'rb'))" "$codex_home/config.toml" >/dev/null 2>&1; then
+        echo "  ✓ codex config: $codex_home/config.toml 可解析"
+      else
+        echo "  ✗ codex config: $codex_home/config.toml 不是合法 TOML —— codex 起来会配置报错"
+      fi
+    else
+      echo "  (无 $codex_home/config.toml —— codex 首跑会自建;crew 网关 provider 需手动配,见 crew×codex spec)"
+    fi
+    local gw_port="${CREW_PROXY_PORT:-8788}"
+    if curl -fsS -m 3 "http://127.0.0.1:$gw_port/health" >/dev/null 2>&1; then
+      echo "  ✓ codex gateway: :$gw_port health ok"
+    else
+      echo "  ✗ codex gateway: :$gw_port 不可达 —— codex 会话请求会失败,查 crew-proxy"
+    fi
+  fi
 }
 
 cmd_version() {

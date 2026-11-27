@@ -31,9 +31,25 @@ T="$(mktemp -d /tmp/crew-claudepid.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
 FUNCS="$T/funcs.sh"
 
-# 抠 claude_pid_of 函数(若存在;不存在则 T3 会失败并提示)
-awk '/^claude_pid_of\(\)|^function claude_pid_of/{found=1} found{print; if(/^\}/) exit}' \
-  "$CLIB" > "$FUNCS" 2>/dev/null || true
+# 抠 claude_pid_of / agent_pid_of / agent_of 函数(若存在;不存在则 T3/T5 会失败并提示)。
+# 2026-11-27:claude_pid_of 变单行别名(真身 agent_pid_of),旧的"匹配函数头扫到 ^}"抽取器
+# 会把单行函数 + 下一函数体抽成错片段。改按函数名起点、以**下一个 ^xx() 函数头**为界的抽取:
+# 每个函数独立抽取,单行/多行都正确。
+extract_fn() { # <file> <fnname> <outfile>
+  awk -v fn="$2" '
+    $0 ~ "^"fn"\\(\\)" { infn=1; start=NR }
+    infn {
+      # 停在下一个函数头(非本函数首行)
+      if (NR > start && $0 ~ /^[a-zA-Z_][a-zA-Z0-9_]*\(\)/) exit
+      print
+    }
+  ' "$1" > "$3" 2>/dev/null || true
+}
+extract_fn "$CLIB" claude_pid_of "$FUNCS"
+for fn in agent_pid_of agent_of; do
+  extract_fn "$CLIB" "$fn" "$T/$fn.sh"
+  [ -s "$T/$fn.sh" ] && cat "$T/$fn.sh" >> "$FUNCS"
+done
 
 # ---- T1:macOS 真 --ppid 语法不可用 → 兼容路径必须能找到伪装的 claude 子进程 ----
 if [ -s "$FUNCS" ] && grep -q "claude_pid_of" "$FUNCS"; then
@@ -107,13 +123,16 @@ fi
 # ---- T3:空壳检测与 cmd_ls 都必须走 claude_pid_of,且每个调用点有兼容回退(源码级守护) ----
 # 判据:claude_pid_of 存在;函数体内含 macOS 兼容路径(ps -axo);bin/crew 里不再有
 # 内联裸调用的 Linux-only ps(允许 claude_pid_of 函数体内部的快路径)。
-FUNCS_BODY="$(awk '/^claude_pid_of\(\)/{found=1} found{print; if(/^\}/) exit}' "$CLIB" 2>/dev/null || true)"
+# T3 语义改为:agent_pid_of 真身存在且含 macOS 兼容路径(claude_pid_of 现为单行别名)
+FUNCS_BODY="$(extract_fn "$CLIB" agent_pid_of /dev/stdout 2>/dev/null || true)"
 if [ -n "$FUNCS_BODY" ] && printf '%s' "$FUNCS_BODY" | grep -q 'ps -axo pid,ppid'; then
   # 函数外的裸 --ppid 调用(cmd_ls / 空壳检测处)必须已替换
-  # 提取"函数外"内容:旧 awk 的 `infn{print}` 会把函数体每行都打印出来,
-  # 导致 OUTSIDE 实为全文件(函数内的 Linux 快路径必然命中 → 恒误报)。
-  # 正确语义:跳过函数头/函数体/收尾 }(含跳过头行),只留函数外行。
-  OUTSIDE="$(awk '/^claude_pid_of\(\)/{infn=1; next} /^\}/ && infn{infn=0; next} !infn' "$CLIB")"
+  # 2026-11-27:定界改用 extract_fn(agent_pid_of 真身)——旧 awk 匹配 ^claude_pid_of 已失效
+  # (该函数现为单行别名),函数体被误判"函数外"恒误报。
+  # 2026-11-27:函数体行集走临时文件(env -v 转义多行串在新 awk 会报 newline in string),
+  # OUTSIDE = 全文件减去函数体行(按行精确集合差)。
+  printf '%s\n' "$FUNCS_BODY" > "$T/funcs-body.txt"
+  OUTSIDE="$(grep -vxF -f "$T/funcs-body.txt" "$CLIB" 2>/dev/null || true)"
   # 只查非注释行:common.sh 函数前的文档注释含历史 Linux 命令字样,注释非代码,
   # 判据语义是"函数外不得有裸代码级 Linux-only ps 调用"。
   if printf '%s\n' "$OUTSIDE" | grep -v '^[[:space:]]*#' | grep -q 'ps --no-headers -o pid,cmd --ppid'; then
@@ -131,6 +150,66 @@ if grep -q "'-axo', 'pid,ppid,command'" "$HB" 2>/dev/null; then
   _ok "T4 crew-heartbeat.js ps 调用带 macOS 兼容分支(-axo 回退)"
 else
   _ng "T4 crew-heartbeat.js 仍是 Linux-only '--ppid'"
+fi
+
+# ---- T5:agent_pid_of / agent_of(codex 融入 2026-11-27)----
+# 伪装 codex 子进程(argv[0] 含 /bin/codex),三断言:
+#   a) agent_pid_of <ppid> codex → 找到该 pid
+#   b) agent_pid_of <ppid> claude → 空(codex 不误判成 claude)
+#   c) agent_pid_of <ppid>(空 agent)→ 按 claude 语义(空,因为子进程是 codex)
+if [ -s "$T/agent_pid_of.sh" ]; then
+  # stub 路径必须含字面 "bin/codex"(探活正则);bin2/codex 不匹配 bin\/codex(2026-11-27 踩:
+  # 首版放 $T/bin2/codex,argv 是 .../bin2/codex,正则 bin\/codex 永不命中 → 探测恒空)。
+  # codex stub 放独立目录 $T/codexbin/bin/codex,与 T1 的 $T/bin/claude 互不干扰。
+  mkdir -p "$T/codexbin/bin"
+  printf '#!/usr/bin/env bash\nsleep 5\n' > "$T/codexbin/bin/codex"
+  chmod +x "$T/codexbin/bin/codex"
+  "$FAKE_PARENT" "$T/codexbin/bin/codex" >/dev/null 2>&1 &
+  FAKE_PARENT_PID2=$!
+  c_pid=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    c_pid="$(agent_pid_of "$FAKE_PARENT_PID2" codex 2>/dev/null || true)"
+    [ -n "$c_pid" ] && break
+    sleep 0.1
+  done
+  if [ -n "$c_pid" ] && kill -0 "$c_pid" 2>/dev/null; then
+    _ok "T5a agent_pid_of codex 找到 codex 子进程 (pid=$c_pid)"
+  else
+    _ng "T5a agent_pid_of codex 探测失败 got='$c_pid'"
+  fi
+  claude_hit="$(agent_pid_of "$FAKE_PARENT_PID2" claude 2>/dev/null || true)"
+  if [ -z "$claude_hit" ]; then
+    _ok "T5b codex 子进程不被 claude 模式误认"
+  else
+    _ng "T5b claude 模式误匹配 codex 进程 got='$claude_hit'"
+  fi
+  empty_hit="$(agent_pid_of "$FAKE_PARENT_PID2" 2>/dev/null || true)"
+  if [ -z "$empty_hit" ]; then
+    _ok "T5c 空 agent 按 claude 语义(codex 进程不命中)"
+  else
+    _ng "T5c 空 agent 意外命中 '$empty_hit'"
+  fi
+  kill -9 "$c_pid" 2>/dev/null
+  kill -9 "$FAKE_PARENT_PID2" 2>/dev/null; wait "$FAKE_PARENT_PID2" 2>/dev/null
+else
+  _ng "T5 bin/crew 缺 agent_pid_of 函数"
+fi
+
+# ---- T6:agent_of 读 .agent state(无文件→claude;=codex→codex;=claude→claude)----
+if [ -s "$T/agent_of.sh" ]; then
+  export CREW_STATE="$T/state-agentof"
+  mkdir -p "$CREW_STATE"
+  got="$(agent_of "noagent-sess" 2>/dev/null || true)"
+  [ "$got" = "claude" ] && _ok "T6a 无 .agent 文件 → claude" || _ng "T6a got='$got'"
+  printf 'codex' > "$CREW_STATE/codexsess.agent"
+  got="$(agent_of "codexsess" 2>/dev/null || true)"
+  [ "$got" = "codex" ] && _ok "T6b .agent=codex → codex" || _ng "T6b got='$got'"
+  printf 'claude' > "$CREW_STATE/claudesess.agent"
+  got="$(agent_of "claudesess" 2>/dev/null || true)"
+  [ "$got" = "claude" ] && _ok "T6c .agent=claude → claude" || _ng "T6c got='$got'"
+  unset CREW_STATE
+else
+  _ng "T6 bin/crew 缺 agent_of 函数"
 fi
 
 echo "=== claude-pid.test.sh: $pass / $total pass, $fail fail ==="

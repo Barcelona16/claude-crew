@@ -5,6 +5,31 @@
 
 `crew version` 读取本文件头部渲染版本摘要;新版本发布 = 在本文件顶部加一节 + 提交。
 
+## [4.1.0] - 2026-11-27
+
+### codex CLI 平级融入(方案 A:全量平级)
+- **`crew <name> --agent codex`**:codex 会话与 claude 会话同套 spawn/attach/kill/pin/send 管理。
+  launcher codex 分支:`-c model=<selector>` 直连 crew 网关(:8788,Responses wire),
+  默认 `--dangerously-bypass-approvals-and-sandbox`(CREW_CODEX_NO_BYPASS=1 关)。
+- **sid 尽力回填**:重启/重建时扫 `~/.codex/session_index.jsonl` + rollout cwd/mtime 核对,
+  唯一命中才 resume;死指自愈归档 prev_sid;同目录多命中宁可新会话不接错历史。
+- **crew switch 对 codex 生效**:免 key(网关全透明),菜单走 `_codex_gateway_models`
+  (网关 /v1/models 实时 → `~/.codex/crew-model-catalog.json` slug 回落);
+  **不走** resolve_picked_model / CCR provider map(Anthropic-wire 落地链是 claude 专属)。
+- **crew send/wake 对 codex 生效**:paneIdle 加 codex 分支(真机采样:idle=
+  「› Ask Codex to do anything」placeholder,busy=「Working (Ns • esc」秒计数);
+  heartbeat 同步 agent 感知,防 codex 会话被记 dead-repl 触发 autoheal。
+- **进程探测 agent 化**:`agent_pid_of`/`agent_of`(common.sh);空壳检查/ls 按会话
+  agent 匹配 `bin/claude|bin/codex`,ls 加 `[codex]` 徽章 + json agent 字段。
+- **crew kill 保身份**:clean(非 --purge)保留 `.agent` 文件 —— agent 类型是会话定义
+  不是运行时状态,kill 重建不丢 codex 身份(端到端冒烟发现)。
+- **doctor codex 节**:有 codex 会话时检查 bin 存在 / config.toml 可解析 / 网关可达。
+- 护栏:`--agent claude` 路径与改造前基线逐行全等(crew-codex-agent.test.sh ⑨);
+  新套件 47 用例注册进 run-all(28/29 PASS,crew-dsh 预存失败与本次无关)。
+- 明确不做:codex 主动 SendMessage 到同伴(claude harness 概念);codex turn-done 回执
+  (codex notify 是进程回调,留 TODO);CCR codex profile 集成(会改写 config.toml,401
+  事故根因,永久绕开)。
+
 ## [Unreleased]
 
 ## [4.0.3] - 2026-10-28

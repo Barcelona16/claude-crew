@@ -8,14 +8,29 @@ die() { log "$*"; exit 1; }
 # 把 live 记成 dead-repl → watcher autoheal 连环重起(resume 混乱根因)。
 # Linux 保留 --ppid 快路径(一次 syscall);macOS(BSD ps)用 -axo pid,ppid 全表 + awk 过滤,
 # 兼容路径也兜底 Linux 老机型(探测 --ppid 是否被支持)。
-claude_pid_of() {
-  [ -n "${1:-}" ] || return 0
+# 2026-11-27 codex 融入:claude_pid_of 保留为旧签名兼容别名,真身移入 agent_pid_of。
+agent_pid_of() {
+  local ppid="${1:-}" agent="${2:-claude}"
+  [ -n "$ppid" ] || return 0
+  # awk 匹配模式按 agent 选:claude → bin/claude,codex → bin/codex;空/未知值按 claude
+  local pat='bin\/claude'
+  [ "$agent" = "codex" ] && pat='bin\/codex'
   local _pids
-  if _pids=$(ps --no-headers -o pid,cmd --ppid "$1" 2>/dev/null); then
-    printf '%s\n' "$_pids" | awk '/bin\/claude/{print $1; exit}'
+  if _pids=$(ps --no-headers -o pid,cmd --ppid "$ppid" 2>/dev/null); then
+    printf '%s\n' "$_pids" | awk -v pat="$pat" '$0 ~ pat {print $1; exit}'
     return 0
   fi
-  ps -axo pid,ppid,command 2>/dev/null | awk -v p="$1" '$2==p && /bin\/claude/{print $1; exit}'
+  ps -axo pid,ppid,command 2>/dev/null | awk -v p="$ppid" -v pat="$pat" '$2==p && $0 ~ pat {print $1; exit}'
+}
+claude_pid_of() { agent_pid_of "${1:-}" claude; }
+
+# agent_of <name> — 读会话的 agent 类型。$CREW_STATE/<name>.agent 值=codex → codex;
+# 其余(文件不存在/值为空或 claude/CREW_STATE 缺)→ claude(缺省语义在此,读方零成本)。
+agent_of() {
+  local name="$1" v=""
+  [ -n "$name" ] && [ -n "${CREW_STATE:-}" ] && [ -f "$CREW_STATE/$name.agent" ] && v=$(cat "$CREW_STATE/$name.agent" 2>/dev/null)
+  [ "$v" = "codex" ] && { echo "codex"; return 0; }
+  echo "claude"
 }
 
 # ── 远程会话层(2026-10-19 三档合一:发现 / 路由 / 配置)────────────────────────

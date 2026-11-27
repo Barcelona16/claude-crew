@@ -22,6 +22,27 @@ ccr_models_for_key() {
   ' "$cfg" 2>/dev/null
 }
 
+# _codex_gateway_models [key_alias] — codex 会话的模型菜单数据源(spec 5.4,2026-11-27):
+#   1) 网关 :8788/v1/models 实时拉(CREW_MODELS_URL_OVERRIDE 测试钩子;3+12s 超时),
+#      取 data[].id(网关全名,如 glm/GLM-5.2 —— codex -c model= 直接用)
+#   2) 空/失败 → 回落 ${CODEX_HOME:-$HOME/.codex}/crew-model-catalog.json 的 **slug** 字段
+#      (id 字段是脏值全为 glm/GLM-5.2,不可用 —— builder check P2-6)
+#   3) 再空 → 空输出(调用方提示)
+# 与 CCR provider map / resolve_picked_model 无关(那是 claude 的 Anthropic-wire 落地链)。
+_codex_gateway_models() {
+  local alias="${1:-personal}"
+  local url="${CREW_MODELS_URL_OVERRIDE:-http://127.0.0.1:${CREW_PROXY_PORT:-8788}/v1/models}"
+  local tok; tok=$(lookup_key "$alias")
+  local out; out=$(fetch_models_url "$url" "$tok" 2>/dev/null | awk -F'\t' '{print $2}')
+  [ -n "$out" ] && { printf '%s\n' "$out"; return 0; }
+  # catalog slug 回落
+  local cat="${CODEX_HOME:-$HOME/.codex}/crew-model-catalog.json"
+  [ -f "$cat" ] && node -e '
+    try { const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
+      for (const m of (c.models||[])) if (m.slug) process.stdout.write(m.slug+"\n");
+    } catch(e) {}' "$cat" 2>/dev/null
+}
+
 # 同上,但返回 CCR 3 的 "provider/model" selector(可直接当 backend / --model 用)。
 # switch/pick 菜单用这个 —— 选中即得可用的 backend 值,无需再拼 provider。
 ccr_models_for_key_full() {

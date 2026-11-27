@@ -93,6 +93,7 @@ TESTS=(
   "claude-pid|bash|test/claude-pid.test.sh"
   "crew-dsh|bash|test/crew-dsh.test.sh"
   "crew-ensure-selector|bash|test/crew-ensure-selector.test.sh"
+  "crew-codex-agent|bash|test/crew-codex-agent.test.sh"
   "crew-help-version|bash|test/crew-help-version.test.sh"
   "crew-integration|bash|test/crew-integration.test.sh"
   "crew-kill|bash|test/crew-kill.test.sh"
