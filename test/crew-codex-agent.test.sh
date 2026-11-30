@@ -425,6 +425,11 @@ out=$(CREW_CODEX_BIN="$MOCK_DIR/codex-mock" "$CL" spawn --name "$NC" --mode fg -
 echo "$out" | grep -q "未写入 state" && _ok "㉖c 逗号串拒且明示未写 state" || _ng "㉖c 输出:$out" ""
 [ -f "$CREW_STATE/$NC.backend" ] && _ng "㉖d 逗号串毒值仍落 state" "" || _ok "㉖d state 无毒值"
 
+echo "--- ㉗ 交互菜单 agent 选择步(源码级守护)---"
+MENU_SH="$SCRIPT_DIR/../bin/crew.d/commands.sh"
+grep -q 'agent 类型' "$MENU_SH" && _ok "㉗a menu 有 agent 选择步" || _ng "㉗a menu 缺 agent 选择" ""
+grep -q 'codex_gateway_models' "$MENU_SH" && _ok "㉗b codex 分支走网关模型菜单" || _ng "㉗b 菜单数据源不对" ""
+
 echo
 echo "=== crew-codex-agent.test.sh: $pass / $total pass, $fail fail ==="
 [ "$fail" = 0 ]

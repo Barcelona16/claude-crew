@@ -189,7 +189,21 @@ cmd_menu() {
     # 2026-09-02:让用户选启动模式(默认 tmux 后台常驻;no-tmux 前台占当前终端)
     local _mode; _mode=$(printf 'tmux (后台常驻,推荐)\nno-tmux (前台,占当前终端)\n' | _pick_one "启动模式 ($newname)" "tmux (后台常驻,推荐)")
     case "$_mode" in no-tmux*) NO_TMUX=1 ;; esac
-    cmd_spawn "$newname"   # 新起:cmd_spawn 里没传 --model 会自动弹选模型
+    # 2026-11-27 codex 融入:选 agent(claude 缺省;codex 走网关模型菜单,免 key 免 CCR 落地链)
+    local _agent; _agent=$(printf 'claude (默认)\ncodex\n' | _pick_one "agent 类型 ($newname)" "claude (默认)")
+    case "$_agent" in codex*)
+      AGENT="codex"
+      "$CS" set "$newname" agent codex >/dev/null
+      local _cm; _cm=$(_codex_gateway_models)
+      if [ -n "$_cm" ]; then
+        local _pm2; _pm2=$(printf '%s\n' "$_cm" | _pick_one "选模型 ($newname, codex/网关)" "")
+        [ -n "$_pm2" ] && BACKEND="$_pm2"
+      else
+        log "codex 模型列表拿不到(网关不可达且无 catalog);起会话后可用 crew switch 重选"
+      fi
+      ;;
+    esac
+    cmd_spawn "$newname"   # 新起:cmd_spawn 里没传 --model 会自动弹选模型(claude 路径)
   else
     # 取回真实会话名(截 "名   (..." 前段)
     local pick_name; pick_name="${chosen%%   (*}"
