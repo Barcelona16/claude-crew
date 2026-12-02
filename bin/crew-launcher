@@ -229,6 +229,129 @@ load_backend_conf() {
   done < "$conf"
 }
 
+# ── sid 漂移体检(2026-12-02)───────────────────────────────────────────────
+# 事故:在 git worktree 等【别的 cwd】里手动起 claude,transcript 落到那个 cwd 对应的
+# project 目录 + 新 sid,而 <name>.sid/.dir/registry 全不跟着变 → 下次 crew <name> 静默
+# --resume 老 sid,用户看到几天前的老界面、误以为历史丢了(2026-12-02 dsh_glm)。
+# 体检规则:launcher 每次要 resume 时,扫 ~/.claude/projects/*/*.jsonl 头部,找 agentName
+# 与本会话同名、且 mtime 比本次要 resume 的那条更新的 transcript → **fail-loud 告警但不
+# 静默切换**(切到哪条是用户决策,自动切会把两个方向的历史都搅乱)。
+# 降级:无 node / 无该目录 / CREW_NO_DRIFT_CHECK=1 → 静默跳过。
+# 覆盖扫描根目录(测试用):CREW_CLAUDE_PROJECTS_DIR
+_claude_projects_root() {
+  printf '%s\n' "${CREW_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
+}
+
+# 文件 mtime(epoch 秒)。macOS/BSD: stat -f %m;Linux/GNU: stat -c %Y。都不行 → 0。
+_file_mtime_epoch() {
+  local f="$1"
+  [ -f "$f" ] || { echo 0; return 0; }
+  stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0
+}
+
+# _scan_same_name_transcripts <name> [root]
+# 输出每行:`<mtime_epoch>\t<sid>\t<cwd>\t<file>`(按 mtime 降序)。
+# 只读每个 jsonl 头部 64KB:agent-name 记录固定在文件开头(claude 起会话时写),
+# 不需要扫 100MB 全文。
+_scan_same_name_transcripts() {
+  local name="$1" root="${2:-$(_claude_projects_root)}"
+  command -v node >/dev/null 2>&1 || return 0
+  [ -d "$root" ] || return 0
+  CREW_SCAN_ROOT="$root" CREW_SCAN_NAME="$name" node -e '
+    const fs=require("fs"),path=require("path");
+    const root=process.env.CREW_SCAN_ROOT, want=process.env.CREW_SCAN_NAME;
+    const LIMIT=65536;
+    let dirs=[]; try{dirs=fs.readdirSync(root);}catch(_){process.exit(0);}
+    const out=[];
+    for(const d of dirs){
+      let ents; try{ents=fs.readdirSync(path.join(root,d));}catch(_){continue;}
+      for(const f of ents){
+        if(!f.endsWith(".jsonl")) continue;
+        const fp=path.join(root,d,f);
+        let st; try{st=fs.statSync(fp);}catch(_){continue;}
+        if(!st.isFile()||st.size===0) continue;
+        let head="";
+        try{
+          const fd=fs.openSync(fp,"r");
+          const buf=Buffer.alloc(Math.min(LIMIT,st.size));
+          fs.readSync(fd,buf,0,buf.length,0); fs.closeSync(fd);
+          head=buf.toString("utf8");
+        }catch(_){continue;}
+        let hit=null, cwd="";
+        for(const line of head.split("\n")){
+          if(!line) continue;
+          let j; try{j=JSON.parse(line);}catch(_){continue;}
+          if(!hit && j && j.type==="agent-name" && j.agentName===want) hit=j;
+          if(!cwd && j && typeof j.cwd==="string" && j.cwd) cwd=j.cwd;
+          if(hit && cwd) break;
+        }
+        if(hit){
+          const sid=(hit.sessionId && String(hit.sessionId))||f.slice(0,-6);
+          // cwd 用 "-" 占位:空字段在 bash `IFS=$'\t' read` 下会被折叠,导致串位
+          out.push([Math.floor(st.mtimeMs/1000), sid, cwd||"-", fp].join("\t"));
+        }
+      }
+    }
+    out.sort((a,b)=>parseInt(b,10)-parseInt(a,10));
+    if(out.length) process.stdout.write(out.join("\n")+"\n");
+  ' 2>/dev/null || true
+}
+
+# _drift_warn <name> <当前要 resume 的 sid> <当前 transcript 文件,可为空=cwd 里没有>
+_drift_warn() {
+  local name="$1" sid="$2" cand="$3"
+  [ "${CREW_NO_DRIFT_CHECK:-}" = "1" ] && return 0
+  command -v node >/dev/null 2>&1 || return 0
+  local cur_epoch=0
+  [ -n "$cand" ] && cur_epoch=$(_file_mtime_epoch "$cand")
+  local lines; lines=$(_scan_same_name_transcripts "$name")
+  [ -n "$lines" ] || return 0
+  local best_e=0 best_sid="" best_cwd="" best_f=""
+  local e s c f
+  while IFS=$'\t' read -r e s c f; do
+    [ -n "$e" ] || continue
+    [ "$s" = "$sid" ] && continue                       # 本次要 resume 的这条自己不算
+    [ "$e" -gt "$cur_epoch" ] 2>/dev/null || continue    # 不比当前新 → 不是漂移
+    [ "$c" = "-" ] && c=""
+    if [ "$e" -gt "$best_e" ]; then best_e="$e"; best_sid="$s"; best_cwd="$c"; best_f="$f"; fi
+  done <<< "$lines"
+  [ -n "$best_sid" ] || return 0
+  local iso; iso=$(date -r "$best_e" '+%Y-%m-%d %H:%M' 2>/dev/null || date -d "@$best_e" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$best_e")
+  # --resume 只在【cwd 编码出的 project 目录】里找 transcript。transcript 记录的 cwd 不一定等于
+  # 它所在的 project 目录(worktree 会话:记录 cwd 是仓库根,目录却是 worktree 路径的编码)。
+  # 两者不一致时,提示里的 --dir 会 resume 不到 → 额外打印 project 目录让用户判断。
+  local best_dir=""; best_dir=$(dirname "$best_f" 2>/dev/null || true)
+  local enc=""; [ -n "$best_cwd" ] && enc=$(printf '%s' "$best_cwd" | sed 's/[^A-Za-z0-9]/-/g')
+  local dir_mismatch=0
+  [ -n "$best_dir" ] && [ "$(basename "$best_dir")" != "$enc" ] && dir_mismatch=1
+  {
+    if [ "$cur_epoch" -eq 0 ]; then
+      echo "[crew-launcher] ⚠ sid 失联:会话 '$name' 的 state sid=$sid 在任何 project 目录里都找不到 transcript,"
+      echo "  但发现同名的历史: $best_sid"
+    else
+      echo "[crew-launcher] ⚠ sid 漂移:会话 '$name' 的 state sid=$sid 指向的不是最新的同名历史。"
+      echo "  更新的同名 transcript: $best_sid"
+    fi
+    echo "    文件: $best_f  (mtime $iso${best_cwd:+, 记录 cwd=$best_cwd})"
+    echo "  常见原因:在别的目录(如 git worktree)手动起过 claude,新 transcript 落到那个 cwd 的 project 目录,crew state 没跟着变。"
+    echo "  本次仍按 state 起,不静默切换。要接上更新的历史:"
+    echo "    crew stop $name"
+    echo "    crew-session set $name prev_sid $sid"
+    echo "    crew-session set $name sid $best_sid"
+    if [ -n "$best_cwd" ]; then
+      echo "    crew-session set $name dir $best_cwd"
+      echo "    # 并把 \$CREW_STATE/registry 里该会话的目录行改成 $best_cwd"
+      echo "    crew $name --dir $best_cwd"
+    fi
+    if [ "$dir_mismatch" = 1 ]; then
+      echo "  ⚠ 注意:该 transcript 的记录 cwd 与它所在的 project 目录不一致(worktree 会话常见),"
+      echo "    claude --resume 只认当前 cwd 对应的 project 目录。若上面 --dir 仍接不上,改用:"
+      echo "    crew $name --dir <能够编码出 $best_dir 的目录,通常是 worktree 路径>"
+    fi
+    echo "  关掉本检查:CREW_NO_DRIFT_CHECK=1"
+  } >&2
+}
+
 # 组装 claude 命令行(数组形式,避 quoting)。cwd = 会话工作目录(算 claude project 目录用)
 build_claude_argv() {
   local name="$1" fresh="$2" cwd="${3:-$PWD}"
@@ -268,6 +391,7 @@ build_claude_argv() {
     if [ -f "$projdir/$sid.jsonl" ]; then _cand="$projdir/$sid.jsonl"
     else _cand=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1); fi
     if [ -n "$_cand" ] && sid_alive "$_cand" "$sid"; then
+      _drift_warn "$name" "$sid" "$_cand"
       argv+=( --resume "$sid" )
     elif [ -n "$_cand" ]; then
       # 文件在但内容不匹配 = 死指。归档 sid + 生成新的。
@@ -278,6 +402,8 @@ build_claude_argv() {
       "$CS" set "$name" sid "$sid" >/dev/null
     else
       # 文件真不在:与旧逻辑一致(--session-id sid,让 claude 自然写出这个 sid 的 transcript)
+      # 2026-12-02:state sid 的文件不见了、但别处存在同名 transcript → 正是"漂移/孤立"形态,告警
+      _drift_warn "$name" "$sid" ""
       argv+=( --session-id "$sid" )
     fi
   else

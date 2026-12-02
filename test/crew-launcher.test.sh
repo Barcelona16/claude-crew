@@ -360,6 +360,111 @@ else
   _ng "launcher-argv.log 未生成" ""
 fi
 
+# ============================================================================
+# Case 26-31: sid 漂移体检(2026-12-02)
+# 背景:在 git worktree 等【别的 cwd】里手动起 claude,transcript 落到另一个 project 目录 +
+# 新 sid,但 <name>.sid/.dir/registry 全不跟着变 → 下次 crew <name> 静默 --resume 老 sid,
+# 用户以为历史丢了(2026-12-02 dsh_glm 事故)。launcher 每次 resume 前体检:同名 agentName
+# 存在更新的 transcript → fail-loud 告警,但**不静默切换**(切换是用户决策)。
+# HOME 指向临时目录,避免扫到真 ~/.claude/projects;也可用 CREW_CLAUDE_PROJECTS_DIR 覆写。
+# ============================================================================
+# 重新 source 一遍 build_claude_argv(Case 13/14 里 source 的是改造前版本),连同漂移体检的辅助函数
+source <(sed -n '/^gen_uuid()/,/^}/p; /^sid_alive()/,/^}/p; /^load_backend_conf()/,/^}/p; /^_claude_projects_root()/,/^}/p; /^_file_mtime_epoch()/,/^}/p; /^_scan_same_name_transcripts()/,/^}/p; /^_drift_warn()/,/^}/p; /^build_claude_argv()/,/^}/p' "$CL")
+
+# ---- Case 26: 同名 + 更新的 transcript → 告警(含新 sid/cwd/恢复指引),argv 仍 resume 老 sid ----
+echo "--- Case 26: sid 漂移 → 告警但不静默切换 ---"
+N="${TEST_PREFIX}-drift"
+OLD_SID="driftold-1111-2222-3333-444444444444"
+NEW_SID="driftnew-5555-6666-7777-888888888888"
+DHOME="$CREW_STATE/drift-home"; DROOT="$DHOME/.claude/projects"
+DPROJ="$DROOT/$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')"
+DOTHER="$DROOT/-tmp-drift-worktree"
+mkdir -p "$DPROJ" "$DOTHER"
+printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$OLD_SID" > "$DPROJ/$OLD_SID.jsonl"
+printf '{"type":"agent-name","agentName":"%s","sessionId":"%s"}\n{"type":"user","cwd":"/tmp/drift-worktree","sessionId":"%s"}\n' \
+  "$N" "$NEW_SID" "$NEW_SID" > "$DOTHER/$NEW_SID.jsonl"
+touch -t 202001010000 "$DPROJ/$OLD_SID.jsonl"   # 老 transcript 设到 2020,新的是现在(>60s 差)
+"$CS" set "$N" backend mock >/dev/null
+"$CS" set "$N" sid "$OLD_SID" >/dev/null
+if command -v node >/dev/null 2>&1; then
+  drift_err=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+  echo "$drift_err" | grep -q "$NEW_SID" && _ok "告警点名更新的 transcript sid" || _ng "告警缺新 sid:$drift_err" ""
+  echo "$drift_err" | grep -q "drift-worktree" && _ok "告警给出新 transcript 的 cwd" || _ng "告警缺 cwd:$drift_err" ""
+  echo "$drift_err" | grep -q "crew-session set" && _ok "告警带恢复指引(crew-session set)" || _ng "告警缺恢复指引:$drift_err" ""
+else
+  _ok "(跳过:无 node,漂移体检降级)"; _ok "(跳过)"; _ok "(跳过)"
+fi
+argv_out=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>/dev/null)
+echo "$argv_out" | grep -A1 -x -- "--resume" | tail -1 | grep -qx "$OLD_SID" \
+  && _ok "仍 --resume 老 sid(不静默切换)" || _ng "argv 被静默改了:$argv_out" ""
+
+# ---- Case 27: 被 resume 的就是最新的 → 不告警(不误报) ----
+echo "--- Case 27: 最新即被 resume 的 → 无告警 ---"
+N="${TEST_PREFIX}-drift-ok"
+OLD_SID="driftokA-1111-2222-3333-444444444444"
+NEW_SID="driftokB-5555-6666-7777-888888888888"
+printf '{"type":"agent-name","agentName":"%s","sessionId":"%s"}\n' "$N" "$OLD_SID" > "$DPROJ/$OLD_SID.jsonl"
+printf '{"type":"agent-name","agentName":"%s","sessionId":"%s"}\n' "$N" "$NEW_SID" > "$DOTHER/$NEW_SID.jsonl"
+touch -t 202001010000 "$DOTHER/$NEW_SID.jsonl"  # 同名的另一条更老
+"$CS" set "$N" backend mock >/dev/null
+"$CS" set "$N" sid "$OLD_SID" >/dev/null
+drift_err=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+[ -z "$drift_err" ] && _ok "最新 sid 不告警" || _ng "误报告警:$drift_err" ""
+rm -f "$DOTHER/$NEW_SID.jsonl"
+
+# ---- Case 28: 更新的 transcript 是别的会话名 → 不告警 ----
+echo "--- Case 28: 异名更新 transcript → 无告警 ---"
+N="${TEST_PREFIX}-drift-other"
+OTHER_SID="driftother-5555-6666-7777-888888888888"
+printf '{"type":"agent-name","agentName":"someone-else","sessionId":"%s"}\n' "$OTHER_SID" > "$DOTHER/$OTHER_SID.jsonl"
+"$CS" set "$N" backend mock >/dev/null
+"$CS" set "$N" sid "$OLD_SID" >/dev/null   # 仍用 Case 27 的 OLD_SID(最新)
+drift_err=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+[ -z "$drift_err" ] && _ok "异名 transcript 不误报" || _ng "误报:$drift_err" ""
+rm -f "$DOTHER/$OTHER_SID.jsonl"
+
+# ---- Case 29: CREW_NO_DRIFT_CHECK=1 → 静音 ----
+echo "--- Case 29: 逃生阀 CREW_NO_DRIFT_CHECK ---"
+N="${TEST_PREFIX}-drift-off"
+OLD_SID="driftoffA-1111-2222-3333-444444444444"
+NEW_SID="driftoffB-5555-6666-7777-888888888888"
+printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$OLD_SID" > "$DPROJ/$OLD_SID.jsonl"
+printf '{"type":"agent-name","agentName":"%s","sessionId":"%s"}\n' "$N" "$NEW_SID" > "$DOTHER/$NEW_SID.jsonl"
+touch -t 202001010000 "$DPROJ/$OLD_SID.jsonl"
+"$CS" set "$N" backend mock >/dev/null
+"$CS" set "$N" sid "$OLD_SID" >/dev/null
+drift_err=$(HOME="$DHOME" CREW_NO_DRIFT_CHECK=1 build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+[ -z "$drift_err" ] && _ok "逃生阀静音成功" || _ng "逃生阀未生效:$drift_err" ""
+rm -f "$DOTHER/$NEW_SID.jsonl"
+
+# ---- Case 30: 无 node → 降级静音、不崩 ----
+echo "--- Case 30: 无 node 降级 ---"
+if ! PATH="/usr/bin:/bin" command -v node >/dev/null 2>&1; then
+  drift_err=$(HOME="$DHOME" PATH="/usr/bin:/bin" build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+  [ -z "$drift_err" ] && _ok "无 node:静默降级" || _ng "无 node 仍有输出:$drift_err" ""
+else
+  _ok "(环境标准路径有 node,降级 case 退化)"
+fi
+
+# ---- Case 31: state sid 全无 jsonl,但同名 transcript 在别处 → 告警 ----
+echo "--- Case 31: sid 无文件但同名历史在别处 → 告警 ---"
+N="${TEST_PREFIX}-drift-orphan"
+LOST_SID="driftlost-1111-2222-3333-444444444444"
+FOUND_SID="driftfound-5555-6666-7777-888888888888"
+printf '{"type":"agent-name","agentName":"%s","sessionId":"%s"}\n' "$N" "$FOUND_SID" > "$DOTHER/$FOUND_SID.jsonl"
+"$CS" set "$N" backend mock >/dev/null
+"$CS" set "$N" sid "$LOST_SID" >/dev/null
+drift_err=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>&1 >/dev/null)
+if command -v node >/dev/null 2>&1; then
+  echo "$drift_err" | grep -q "$FOUND_SID" && _ok "state sid 无文件时点名同名历史" || _ng "未告警:$drift_err" ""
+else
+  _ok "(跳过:无 node)"
+fi
+argv_out=$(HOME="$DHOME" build_claude_argv "$N" 0 "$PWD" 2>/dev/null)
+echo "$argv_out" | grep -A1 -x -- "--session-id" | tail -1 | grep -qx "$LOST_SID" \
+  && _ok "仍按 state sid 起(不静默抢占别人的历史)" || _ng "argv 被改:$argv_out" ""
+rm -f "$DOTHER/$FOUND_SID.jsonl"
+
 echo
 echo "=== crew-launcher.test.sh: $pass / $total pass, $fail fail ==="
 [ "$fail" -eq 0 ]

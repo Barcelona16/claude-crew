@@ -32,6 +32,20 @@
 
 ## [Unreleased]
 
+### sid 漂移体检(crew-launcher)
+- **fail-loud 告警**:`crew <name>` 要 `--resume` 时,扫 `~/.claude/projects/*/*.jsonl` 头部
+  (只读前 64KB),找 `agentName == 会话名` 且 mtime 比目标 transcript 更新的那条 → stderr 告警,
+  点名新 sid / 文件 / mtime / cwd,并给出恢复命令(`crew stop` → `crew-session set prev_sid|sid|dir`
+  → registry 改行 → `crew <name> --dir <cwd>`)。
+- **不静默切换**:仍按 state sid `--resume`。切到哪条是用户决策,自动切会把两个方向的历史都搅乱。
+- 背景事故:在 git worktree 等别的 cwd 里手动起 claude,transcript 落到那个 cwd 的 project 目录 +
+  新 sid,而 `<name>.sid/.dir`/registry 全不跟着变 → 下次 `crew <name>` 静默 resume 老 sid,用户
+  以为历史丢了(2026-12-02 dsh_glm,`6c0fa3db` → `3f8bd6d7`)。
+- **state sid 的 jsonl 不在任何地方**但存在同名 transcript 时也告警(孤立/漂移形态)。
+- 降级/逃生:无 node、无 transcript 目录 → 静默跳过;`CREW_NO_DRIFT_CHECK=1` 全局静音;
+  `CREW_CLAUDE_PROJECTS_DIR` 可覆写扫描根(测试用)。
+- 测试:`test/crew-launcher.test.sh` Case 26–31(告警/不误报/异名/逃生阀/无 node/孤立),共 61 用例。
+
 ## [4.0.3] - 2026-10-28
 
 ### 监控台本机免登录(打开即看)
