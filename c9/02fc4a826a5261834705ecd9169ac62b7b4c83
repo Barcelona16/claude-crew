@@ -1,0 +1,32 @@
+test/crew-launcher.test.sh
+  s_3a410e0015daec::t_2b9090b7354aa4 371
+  s_3a410e0015daec::t_e379d9d063ff65 372
+  s_3a410e0015daec::t_c8eb9a8b54cb0b 363-370,373-467
+CHANGELOG.md
+  s_3a410e0015daec::t_1def1fa4c318c6 35-48
+bin/crew-launcher
+  s_3a410e0015daec::t_d6dfac20d5650f 394
+  s_3a410e0015daec::t_74e82f8eb4cc05 320-326,335
+  s_3a410e0015daec::t_572057e0a85bae 346-350
+  s_3a410e0015daec::t_bb1281cbbe69c3 315
+  s_3a410e0015daec::t_1a677108839bcf 328-334
+  s_3a410e0015daec::t_1e394abdfd7134 290-291
+  s_3a410e0015daec::t_fb211f3d7fdd43 232-289,292-314,316-319,327,336-345,351-354
+  s_3a410e0015daec::t_0f77d378dc3d55 405-406
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.7",
+  "base_commit_sha": "c902fc4a826a5261834705ecd9169ac62b7b4c83",
+  "prompts": {},
+  "sessions": {
+    "s_3a410e0015daec": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a665df9e-df35-4208-87c4-8679314a1587",
+        "model": "deepseek-v4-1-flash-261017"
+      },
+      "human_author": "wangqiwang1 <wangqiwang1@jd.com>"
+    }
+  }
+}
