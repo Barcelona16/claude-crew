@@ -2,39 +2,86 @@
 
 <p align="right"><a href="./README.md">中文</a> · <a href="./README.en.md">English</a></p>
 
-Named, attachable, persistent **tmux sessions for [Claude Code](https://claude.com/claude-code)**,
-with pluggable model backends.
+Named, attachable, persistent **tmux sessions for multiple Agent CLIs**. Claude Code is the
+default; Codex CLI and the ZCode TUI are also supported.
 
 ![demo](docs/crew-demo.gif)
 
-A *crew session* is a tmux session running `claude`, pinned to a **name**, a **backend**
-(base URL + model + token + env), and a **stable session-id**. That gives you:
+A *crew session* is a named tmux session running a selected Agent CLI, with an **engine** and
+engine-specific model/environment configuration. That gives you:
 
 - **Address a long-lived agent by name** — `crew api "add rate limiting"`, `crew docs "update the changelog"`.
 - **Attach any time to watch** — `crew attach api` drops you into the live session.
-- **Persistence** — sessions `--resume` the same conversation across tmux/host restarts.
-- **Per-session model + key switching** — two knobs (`--model` / `--key`) over CCR; run one session on Opus, another on a different model.
-- **Don't want to remember flags? `--pick` pops a menu** — `crew <name> --pick` walks you through model → key → tmux (fzf if installed, else a numbered prompt); an existing session preselects its last config, just hit Enter.
-- **Automatic multi-key failover** — give a model a priority-ordered list of keys; when the top one fails repeatedly (401/403/429/5xx), the local `crew-proxy` transparently switches to the next, invisibly to claude.
+- **Persistent session management** — Claude/Codex sessions can resume history; ZCode history
+  restoration follows the TUI's own behavior, and Crew does not pass it `--resume`.
+- **Choose an engine and model per session** — Claude is the default; sessions can also use Codex or ZCode. Model and credential configuration differs by engine.
+- **Claude/Codex: don't want to remember flags? `--pick` pops a menu** — `crew <name> --pick`
+  lets you choose model/key/tmux (fzf if installed, else a numbered prompt); an existing session
+  can reuse its last config.
+- **Claude multi-key failover** — Claude sessions using CCR/crew-proxy can fail over through a priority-ordered key list.
 
-It's a thin, dependency-light bash script (just tmux + Claude Code). No daemon, no config server,
-**no dependency on any particular project**.
+Crew is a lightweight Bash tool; persistent named sessions require tmux, and each Agent CLI must
+be installed separately. Crew has **no dependency on any particular project**.
+
+## Engines and prerequisites
+
+Crew does not install the Agent CLIs. Install only the engine(s) you plan to use.
+
+| Engine | Prerequisites and configuration | Start a session |
+|---|---|---|
+| Claude Code (default) | Claude Code CLI. For Claude's CCR model routing/key failover, configure CCR3, crew-proxy, and your own gateway token as described below. | `crew my-claude` |
+| Codex | Codex CLI, working Codex authentication, and a Codex provider/model configuration pointing to a compatible model gateway. Follow the [official OpenAI Codex CLI guide](https://learn.chatgpt.com/docs/codex/cli) to install and sign in. Crew does not install Codex or generate its `config.toml`. | `crew my-codex --agent codex --model glm/GLM-5.2` |
+| ZCode | The organization-provided **terminal TUI/CLI** is required. The ZCode desktop app alone may not include the terminal TUI Crew needs. A Node CLI distribution also requires a Node 22+ runtime supporting `node:sqlite`, the `@zcode/tui` package, and `zcode-builtin.json`; a standalone `zcode` executable may bundle its runtime. | `crew my-zcode --agent zcode` |
+
+Codex is resolved from `PATH` or `CREW_CODEX_BIN`. ZCode is resolved from `PATH` (`zcode`) and
+supports the `/opt/zcode` layout; configure `CREW_ZCODE_BIN` for an executable, or
+`CREW_ZCODE_CLI` plus `CREW_ZCODE_NODE` for a `.cjs` entry point and Node runtime. For the Node
+CLI, `CREW_ZCODE_PROVIDER_CONFIG` can point to the built-in provider config, and
+`CREW_ZCODE_PERSONAL_PROVIDER_CONFIG` can point to your personal provider config. Follow your
+organization's ZCode distribution instructions; this repository does not provide a public
+installer.
+
+Authentication and model routing are engine-specific: Claude's CCR config is not a substitute
+for Codex's `config.toml` or ZCode's provider config. Codex sessions can receive `CREW_API_KEY`
+from Crew's `keys.conf`, but the Codex provider still needs to be configured. To use Crew gateway
+models in ZCode, the corresponding provider/model must be loaded when ZCode starts. Crew will not
+automatically restart an existing ZCode session just to load newly added models.
+
+**Codex safety:** Crew launches Codex with `--dangerously-bypass-approvals-and-sandbox` by
+default. Set `CREW_CODEX_NO_BYPASS=1` before starting Crew if you do not want approvals and the
+sandbox bypassed.
+
+`crew switch <session>` does not change the engine; available model/key controls depend on that
+engine (Claude: key + model; Codex: model; ZCode: key + model). Use distinct session names for
+different engines:
+
+```bash
+crew my-claude
+crew my-codex --agent codex --model glm/GLM-5.2
+crew my-zcode --agent zcode
+
+crew switch my-codex   # choose a Codex gateway model
+crew switch my-zcode   # choose a key/model already loaded in ZCode
+```
 
 ## Install
 
 ```bash
 git clone <this repo> && cd claude-crew
-bash install.sh          # symlinks `crew` into ~/.local/bin + wires the session statusLine
+bash install.sh          # installs Crew; statusLine integration is Claude Code-only
 crew --help
 ```
 
-`install.sh` also points Claude Code's statusLine at this repo's bundled `bin/crew-statusline.sh`, so every session shows `⬡ name · model · 🔑key` at the bottom. Idempotent and non-destructive: it only touches the `statusLine` key in `~/.claude/settings.json`, and only when that key is empty or already points at some `crew-statusline.sh`; a third-party statusLine is left as-is with a hint. Pass `--no-statusline` to skip it.
+`install.sh` only installs Crew and attempts to point **Claude Code's** statusLine at the bundled
+`bin/crew-statusline.sh`. It does not install Claude/Codex/ZCode or modify Codex/ZCode config.
+The statusLine setup is idempotent and non-destructive: it only touches the `statusLine` key in
+`~/.claude/settings.json`; a third-party statusLine is left as-is with a hint. Pass
+`--no-statusline` to skip it.
 
 ## One-shot `setup.sh` (macOS / Linux)
 
-`install.sh` only installs the `crew` tool itself (session management on your existing Claude).
-To get the full **multi-model switching + key failover** stack, run `setup.sh` — it wires up the
-dependencies in one go:
+`setup.sh` is only for **Claude + CCR3/crew-proxy** model switching and key failover. It does not
+install Codex/ZCode or configure their providers:
 
 ```bash
 git clone <repo> && cd claude-crew
@@ -78,9 +125,9 @@ crew inbox                # read your own mailbox
 ```
 
 Session name defaults to the current directory's basename (deduped with a number on
-collision). The directory↔name map and each session's id live under
-`~/.local/share/claude-crew/`, so re-running `crew` from the same directory reattaches
-the same conversation.
+collision). The directory↔name map and session state live under
+`~/.local/share/claude-crew/`; rerunning `crew` in the same directory continues or enters
+the session according to that engine's history behavior.
 
 **Flags:** `--model <name>` pick a model preset (`--backend` is a hidden alias) · `--key <alias>`
 switch the API key (`--key -` clears) · `--pick` (`-p`) **interactive menus for model → key → tmux**
@@ -90,7 +137,15 @@ when the current dir already has a session, defaults preselect its last model/ke
 default**; `CREW_YOLO=0` disables globally). After a `--model`/`--key` switch, an interactive
 terminal **auto-attaches**.
 
-## Model presets (over CCR)
+The `--model`/`--key`/`--pick`/`--fresh` flag descriptions above apply to Claude/Codex paths.
+ZCode uses its TUI model catalog and `crew switch` sends the native `/model` command.
+`--safe` applies to Claude; Codex approval/sandbox behavior is controlled by
+`CREW_CODEX_NO_BYPASS`.
+
+## Claude model presets (over CCR)
+
+This section and the following CCR/crew-proxy instructions apply only to Claude Code sessions;
+Codex and ZCode use their respective CLI/provider configurations.
 
 A preset is `~/.config/claude-crew/backends/<name>.conf` (sourced as bash). `crew models`
 lists them all. Each defines how it routes (`BASE_URL` / `MODEL` / `TOKEN`) and its `KEY_MODE`
@@ -255,10 +310,10 @@ bind-key -T copy-mode-vi y                send-keys -X copy-pipe-and-cancel "pbc
 
 ## Notes & gotchas
 
-- **Session isolation.** Named sessions are persistent (`--resume`) *and* inherit their
-  working directory's `CLAUDE.md`. For a clean one-off task, use a fresh session name in a
-  neutral directory (or `--fresh`) — otherwise prior history or a project's `CLAUDE.md` can
-  steer the agent off-task.
+- **Session isolation.** Claude sessions resume with `--resume` and inherit their working
+  directory's `CLAUDE.md`. For a clean one-off Claude task, use a fresh session name in a neutral
+  directory (or `--fresh`) — otherwise prior history or a project's `CLAUDE.md` can steer it
+  off-task. Codex and ZCode use their own history/context behavior.
 - **Container-friendly.** The "is the backend already up?" check uses bash's built-in
   `/dev/tcp` (falling back to `nc`/`lsof`/`ss`), so it works in minimal containers that
   ship no `lsof` — where an `lsof`-based check would silently fail and spawn duplicate backends.

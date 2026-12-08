@@ -212,5 +212,25 @@ else
   _ng "T6 bin/crew 缺 agent_of 函数"
 fi
 
+# ---- T7:agent 通过 exec 占用 pane_pid 本身时也必须识别 ----
+mkdir -p "$T/zcodebin"
+printf '#!/usr/bin/env bash\nsleep 5\n' > "$T/zcodebin/zcode"
+chmod +x "$T/zcodebin/zcode"
+"$T/zcodebin/zcode" >/dev/null 2>&1 &
+ZCODE_PID=$!
+zcode_hit=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  zcode_hit="$(agent_pid_of "$ZCODE_PID" zcode 2>/dev/null || true)"
+  [ -n "$zcode_hit" ] && break
+  sleep 0.1
+done
+if [ "$zcode_hit" = "$ZCODE_PID" ]; then
+  _ok "T7 exec 后 agent 自身占用 pane_pid 时仍判定为 live"
+else
+  _ng "T7 未识别 pane_pid 本身的 ZCode 进程 got='$zcode_hit' expected='$ZCODE_PID'"
+fi
+kill -9 "$ZCODE_PID" 2>/dev/null
+wait "$ZCODE_PID" 2>/dev/null
+
 echo "=== claude-pid.test.sh: $pass / $total pass, $fail fail ==="
 [ "$fail" = 0 ]

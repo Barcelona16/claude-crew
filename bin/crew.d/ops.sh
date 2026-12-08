@@ -248,6 +248,28 @@ sys.exit(0 if 'apiKeyHelper' in d else 1)" 2>/dev/null; then
       echo "  ✗ codex gateway: :$gw_port 不可达 —— codex 会话请求会失败,查 crew-proxy"
     fi
   fi
+
+  if grep -qs '^zcode$' "$CREW_STATE"/*.agent 2>/dev/null; then
+    echo "== zcode =="
+    . "$SCRIPT_DIR/crew-zcode-runtime.sh"
+    if resolve_zcode_runtime; then
+      if [ "$ZCODE_LAUNCH_KIND" = "binary" ]; then
+        echo "  ✓ zcode executable: $ZCODE_BIN"
+      else
+        echo "  ✓ zcode CLI: $ZCODE_CLI"
+        if [ "$ZCODE_NODE_KIND" = "electron" ]; then
+          echo "  ✓ zcode runtime: Electron-as-Node ($ZCODE_NODE)"
+        else
+          echo "  ✓ zcode runtime: $ZCODE_NODE"
+        fi
+        echo "  ✓ zcode provider catalog: $ZCODE_PROVIDER_CONFIG"
+      fi
+    else
+      echo "  ✗ $ZCODE_RESOLVE_ERROR"
+    fi
+    echo "  ✓ 每个 Crew 会话使用独立 HOME/XDG 数据目录；配置与登录需按会话分别初始化"
+    echo "  ! ZCode idle 提示尚未验证：Crew wake 对 ZCode fail-closed，不会自动注入消息"
+  fi
 }
 
 cmd_version() {
@@ -291,12 +313,13 @@ cmd_help() {
     *) sed -n '9,42p' "$0" | sed 's/^# \{0,1\}//' | grep -A3 -B1 -- "$1" || echo "(没找到 '$1';help --all 看全量)"; return 0 ;;
   esac
   cat <<'HEOF'
-crew —— Claude Code 常驻会话管理器
+crew —— 多引擎 Agent 常驻会话管理器（Claude Code / Codex / ZCode）
 
 日常 10 命令(新手从这里开始):
-  crew <名字>              起/进入会话(不带 --model 会弹选模型菜单,菜单自动含上游最新模型)
+  crew <名字>              起/进入会话(默认 Claude；可用 --agent 选 Codex/ZCode)
+  crew <名字> --agent <引擎>  指定 claude|codex|zcode
   crew ls                  列出所有会话(状态/模型/key/目录)
-  crew switch <名字>        交互换 key/model(选中即生效)
+  crew switch <名字>        按引擎交互切换模型/key（可选项因引擎而异）
   crew send <名字> "消息"    给会话发消息(它忙则排队,闲则唤醒)
   crew dsh [流水线]         终端连远程 dsh:选流水线→连 lead,/switch 切子代理
   crew status <名字>        看会话健康(心跳/未读/挂起)

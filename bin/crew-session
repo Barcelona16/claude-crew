@@ -26,7 +26,7 @@
 #   notify       Stop hook 完成通知目标(erp 或群 id)
 #   settings     per-session settings.json(Stop hook 用)
 #   nohup        某类历史遗留 marker(极少用)
-#   agent        agent 二进制类型(claude|codex;缺省按 claude,读方 agent_of 承担)
+#   agent        agent 二进制类型(claude|codex|zcode;缺省按 claude,读方 agent_of 承担)
 #
 # 环境变量:
 #   CREW_STATE   状态目录,默认 $XDG_DATA_HOME/claude-crew 或 $HOME/.local/share/claude-crew
@@ -112,6 +112,12 @@ cmd_set() {
       echo "  查合法值:crew models" >&2
       return 1
     fi
+  fi
+  if [ "$field" = agent ] && [ -n "$value" ]; then
+    case "$value" in
+      claude|codex|zcode) ;;
+      *) echo "[crew-session] invalid agent '$value' — 只接受 claude|codex|zcode" >&2; return 1 ;;
+    esac
   fi
   # 2026-09-01 审计日志:排查"某会话 state.backend/key 被神秘改坏"用。追加到 audit.log 每行 JSON:
   # ts / field / name / old / new / pid / ppid / cmd(调用者进程命令行,能定位到 crew subcommand)

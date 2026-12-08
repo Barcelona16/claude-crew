@@ -2,7 +2,7 @@
 # test/run-all.sh — claude-crew 统一测试入口(2026-10-28)
 #
 # 一条命令跑完整个测试套件:
-#   - 22 个 bash 测试(test/*.test.sh)
+#   - 23 个 bash 测试(test/*.test.sh)
 #   - 5 个 python 测试(setup/test_*.py + test/ccr-v3.test.py)
 #   - 可选 test/scenarios/run-all.sh(--with-scenarios)
 #
@@ -111,6 +111,7 @@ TESTS=(
   "crew-wake|bash|test/crew-wake.test.sh"
   "crew-watcher|bash|test/crew-watcher.test.sh"
   "crew-web|bash|test/crew-web.test.sh"
+  "crew-zcode-agent|bash|test/crew-zcode-agent.test.sh"
   "pane-idle-repl-busy|bash|test/pane-idle-repl-busy.test.sh"
   "py-crew-proxy|py|setup/test_crew_proxy.py"
   "py-crew-proxy-fixes|py|setup/test_crew_proxy_fixes.py"

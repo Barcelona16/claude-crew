@@ -257,15 +257,17 @@ CREW_NO_MENU=1 CREW_CODEX_BIN="$MOCK_DIR/codex-mock" "$BIN" "$N" --agent codex -
 
 echo "--- ⑪ 空壳检查 codex 化:live pane 子进程为 codex → attach 不 kill(单测层)---"
 # 在 session.sh 源码级守护:cmd_spawn 的空壳检查必须用 agent_pid_of(带 agent 参数)
-if grep -q 'agent_pid_of "\$_pane_pid" "\$(agent_of' "$SCRIPT_DIR/../bin/crew.d/session.sh" 2>/dev/null; then
+if grep -Fq '_agent_pid=$(agent_pid_of "$_pane_pid" "$_agent_type")' "$SCRIPT_DIR/../bin/crew.d/session.sh" 2>/dev/null \
+  && grep -Fq '_agent_type=$(agent_of "$name")' "$SCRIPT_DIR/../bin/crew.d/session.sh" 2>/dev/null; then
   _ok "⑪a 空壳检查走 agent_pid_of(agent 感知)"
 else
   _ng "⑪a 空壳检查仍硬编码 claude 探测" ""
 fi
 
 echo "--- ⑫ _codex_gateway_models:网关拉取 + catalog slug 回落 ---"
-# 函数在 crew.d/models.sh,source 单测(crew.d 文件是纯函数库,可安全 source)
-source <(sed -n '/^_codex_gateway_models()/,/^}/p' "$SCRIPT_DIR/../bin/crew.d/models.sh")
+# 函数及其 lookup_key/fetch_models_url 依赖都在 crew.d/models.sh；
+# source 整个纯函数库，避免只抽取目标函数时把依赖漏掉。
+source "$SCRIPT_DIR/../bin/crew.d/models.sh"
 # 12a:假端点(python http.server 一次性)返回 fixture JSON → 输出 id 列
 FIX_DIR="$MOCK_DIR/gwfix"; mkdir -p "$FIX_DIR"
 cat > "$FIX_DIR/models.json" <<'EOF'

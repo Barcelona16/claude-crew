@@ -241,6 +241,9 @@ AS_OUT=$(CREW_STATE="$T/agent-state" node -e "const {agentOfSession}=require('$W
 printf 'claude' > "$T/agent-state/clsess.agent"
 AS_OUT=$(CREW_STATE="$T/agent-state" node -e "const {agentOfSession}=require('$WAKE'); process.stdout.write(agentOfSession('clsess'))" 2>/dev/null)
 [ "$AS_OUT" = "claude" ] && _ok "16c .agent=claude → claude" || _ng "16c got=$AS_OUT"
+printf 'zcode' > "$T/agent-state/zcsess.agent"
+AS_OUT=$(CREW_STATE="$T/agent-state" node -e "const {agentOfSession}=require('$WAKE'); process.stdout.write(agentOfSession('zcsess'))" 2>/dev/null)
+[ "$AS_OUT" = "zcode" ] && _ok "16d .agent=zcode → zcode" || _ng "16d got=$AS_OUT"
 
 echo "--- Case 17: wake() 端到端对 codex 会话(自动认 agent + 注字)---"
 mkdir -p "$T/agent-state"; printf 'codex' > "$T/agent-state/cx.agent"
@@ -266,6 +269,23 @@ capcnt18="$T/capcnt18"; : > "$capcnt18"
 bm=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="cx" FAKE_TMUX_PANE="$CODEX_BUSY_MIN_PANE" FAKE_TMUX_CAPCNT="$capcnt18" \
   node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('cx','codex')))" 2>/dev/null)
 [ "$bm" = "false" ] && _ok "18 codex 忙态分钟形态(1m 49s)判 false(不靠稳定性兜底)" || _ng "18 got=$bm(期望 false)"
+
+# ---- Case 19: ZCode 不存在可靠 idle 判据，必须 fail-closed，不能自动注入 ----
+echo "--- Case 19: ZCode idle 未验证 → fail-closed，不注入消息 ---"
+printf 'zcode' > "$T/agent-state/zcsess.agent"
+capcnt19="$T/capcnt19"; : > "$capcnt19"
+SENT19="$T/sent19.log"; : > "$SENT19"
+rm -f "$PEND"
+zcode_idle=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="zcsess" FAKE_TMUX_PANE="$CODEX_IDLE_PANE" \
+  FAKE_TMUX_CAPCNT="$capcnt19" node -e "const {paneIdle}=require('$WAKE'); process.stdout.write(String(paneIdle('zcsess','zcode')))" 2>/dev/null)
+[ "$zcode_idle" = "false" ] && _ok "19a paneIdle 对 ZCode 恒为 false" || _ng "19a got=$zcode_idle(期望 false)"
+rc=$(PATH="$FAKE_BIN:$PATH" FAKE_TMUX_SESSIONS="zcsess" FAKE_TMUX_PANE="$CODEX_IDLE_PANE" \
+  FAKE_TMUX_CAPCNT="$capcnt19" FAKE_TMUX_SENT="$SENT19" WAKE_PENDING_FILE="$PEND" \
+  CREW_STATE="$T/agent-state" node "$WAKE" zcsess >/dev/null 2>&1; echo $?)
+[ "$rc" = 2 ] && _ok "19b ZCode wake 按忙态处理(exit 2)" || _ng "19b exit=$rc(期望 2)"
+[ ! -s "$SENT19" ] && _ok "19c 未向未知状态的 ZCode TUI 注入消息" || _ng "19c 意外注入: $(cat "$SENT19")"
+[ -f "$PEND" ] && node -e "const a=JSON.parse(require('fs').readFileSync('$PEND'));process.exit(a.length===1&&a[0].session==='zcsess'?0:1)" \
+  && _ok "19d nudge 安全进入 pending 队列" || _ng "19d pending 队列不正确"
 
 echo
 echo "=== crew-wake.test.sh: $pass / $total pass, $fail fail ==="

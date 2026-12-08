@@ -2,34 +2,61 @@
 
 <p align="right"><a href="./README.md">中文</a> · <a href="./README.en.md">English</a></p>
 
-给 [Claude Code](https://claude.com/claude-code) 的**命名、可 attach、可持久化的 tmux 会话管理器**,后端可插拔。
+面向多个 Agent CLI 的**命名、可 attach、可持久化的 tmux 会话管理器**。默认使用 [Claude Code](https://claude.com/claude-code)，也支持 Codex CLI 和 ZCode TUI。
 
 ![demo](docs/crew-demo.gif)
 
-一个 *crew 会话* = 一个跑着 `claude` 的具名 tmux 会话,绑定一个**名字**、一个**后端**(base URL + 模型 + token + 环境变量)和一个**固定的 session-id**。于是你能:
+一个 *crew 会话* = 一个运行指定 Agent CLI 的具名 tmux 会话，绑定一个**名字**、一个**引擎**和对应的模型/环境配置。于是你能:
 
 - **按名字指挥长活 agent** —— `crew api "加限流"`、`crew docs "更新 changelog"`
 - **随时 attach 观察它干活** —— `crew attach api` 直接进到活会话里看
-- **持久** —— 会话用 `--resume` 接回同一段对话,跨 tmux/宿主机重启不丢
-- **每会话可切模型 + key** —— `--model` / `--key` 两个旋钮(经 CCR),一个会话跑 Opus、另一个跑别的模型
-- **懒得记 flag?`--pick` 弹菜单选** —— `crew <名> --pick` 依次交互选 model → key → tmux(有 fzf 用 fzf,否则数字菜单);已有会话默认沿用上次配置,回车即可
-- **多 key 自动降级** —— 可给一个模型配一串按优先级排的 key,最高优先级的连续失败(401/403/429/5xx)时,本地 `crew-proxy` 自动透明切到下一把,对 claude 无感知
+- **会话可持久管理** —— Claude/Codex 会话可恢复历史；ZCode 的历史恢复遵循其 TUI 自身行为，Crew 不传入 `--resume`
+- **每会话独立选择引擎与模型** —— 默认是 Claude；也可为会话指定 Codex 或 ZCode。模型、密钥的配置方式因引擎而异
+- **Claude/Codex 懒得记 flag?`--pick` 弹菜单选** —— `crew <名> --pick` 交互选择模型/key/tmux(有 fzf 用 fzf,否则数字菜单);已有会话可沿用上次配置
+- **Claude 多 key 自动降级** —— 对 Claude 的 CCR/crew-proxy 配置，可给模型设置按优先级排列的 key，失败时自动切换
 
-它是一个依赖极少的 bash 脚本(只要 tmux + Claude Code)。无守护进程、无配置服务、**不依赖任何具体项目**。
+Crew 本身是轻量 Bash 工具；持久会话需要 tmux，每种 Agent 引擎需另行安装。无论选择哪种引擎，Crew 都不依赖某个具体项目。
+
+## 引擎与依赖
+
+Crew 不会替用户安装 Agent CLI。按需安装要使用的引擎即可，不需要把三种引擎全部装齐。
+
+| 引擎 | 依赖与配置 | 启动示例 |
+|---|---|---|
+| Claude Code（默认） | Claude Code CLI。若要使用 Claude 的 CCR 模型路由/key failover，还需按下文安装配置 CCR3、crew-proxy 和个人网关 token | `crew my-claude` |
+| Codex | Codex CLI、可用的 Codex 登录/认证，以及 Codex CLI 中指向兼容模型网关的 provider/model 配置。按 [OpenAI Codex CLI 官方文档](https://learn.chatgpt.com/docs/codex/cli)安装和登录；Crew 不安装 Codex，也不生成其 `config.toml` | `crew my-codex --agent codex --model glm/GLM-5.2` |
+| ZCode | 需组织提供的 ZCode **终端 TUI/CLI**。桌面 App 不一定包含可供 Crew 启动的终端 TUI。Node CLI 发行包还需支持 `node:sqlite` 的 Node 22+ runtime、`@zcode/tui` 及 `zcode-builtin.json`；独立 `zcode` 可执行文件则按发行包自带依赖运行 | `crew my-zcode --agent zcode` |
+
+Codex 可执行文件默认从 `PATH` 查找，也可通过 `CREW_CODEX_BIN` 指定。ZCode 默认查找 `PATH` 中的 `zcode`，并支持 `/opt/zcode` 部署；也可通过 `CREW_ZCODE_BIN` 指定可执行文件，或用 `CREW_ZCODE_CLI` + `CREW_ZCODE_NODE` 指定 `.cjs` 入口与 Node runtime。Node CLI 的 provider 配置可通过 `CREW_ZCODE_PROVIDER_CONFIG` 指定；个人配置可通过 `CREW_ZCODE_PERSONAL_PROVIDER_CONFIG` 指定。ZCode 的具体安装渠道请以组织提供的发行说明为准。
+
+各引擎的认证和模型路由不是同一套：Claude 的 CCR 配置不等同于 Codex 的 `config.toml` 或 ZCode provider 配置。Codex 会话可从 Crew 的 `keys.conf` 获得 `CREW_API_KEY`，但仍需预先配置 Codex provider；ZCode 要使用 Crew 网关模型，需让对应 provider/model 在启动时加载。ZCode 旧会话不会被 Crew 自动重启以加载后来新增的模型。
+
+**Codex 安全提示：**Crew 默认以 `--dangerously-bypass-approvals-and-sandbox` 启动 Codex。若不希望绕过审批和沙箱，请在启动 Crew 前设置 `CREW_CODEX_NO_BYPASS=1`。
+
+`crew switch <会话>` 不切换引擎；可切换的模型/密钥因引擎而异（Claude：key + model；Codex：model；ZCode：key + model）。建议不同引擎用不同会话名：
+
+```bash
+crew my-claude
+crew my-codex --agent codex --model glm/GLM-5.2
+crew my-zcode --agent zcode
+
+crew switch my-codex   # 选择 Codex 网关模型
+crew switch my-zcode   # 选择 ZCode 已加载的 key/model
+```
 
 ## 安装
 
 ```bash
 git clone <this repo> && cd claude-crew
-bash install.sh          # 把 `crew` 软链到 ~/.local/bin + 接线会话 statusLine
+bash install.sh          # 安装 crew 命令；statusLine 仅适用于 Claude Code
 crew --help
 ```
 
-`install.sh` 顺带把 Claude Code 的 statusLine 指向本仓自带的 `bin/crew-statusline.sh`,会话底部常显 `⬡ 会话名 · 模型 · 🔑key`。幂等且非破坏:只动 `~/.claude/settings.json` 的 `statusLine` 键,且仅当它为空或本就指向某个 `crew-statusline.sh`;第三方 statusLine 原样保留只给提示。加 `--no-statusline` 完全跳过。
+`install.sh` 只安装 Crew 命令，并尝试把 **Claude Code** 的 statusLine 指向本仓自带的 `bin/crew-statusline.sh`，显示 Crew 会话信息；不会安装 Claude/Codex/ZCode，也不会改 Codex 或 ZCode 配置。幂等且非破坏：只动 `~/.claude/settings.json` 的 `statusLine` 键；第三方 statusLine 原样保留。加 `--no-statusline` 可完全跳过。
 
 ## 一键 `setup.sh`(mac / Linux 通用)
 
-`install.sh` 只装 `crew` 工具本身(会话管理,配合你现成的 Claude 就能用)。要拿到「多模型切换 + key 降级」这套,跑 `setup.sh` 一键配依赖:
+`setup.sh` 仅用于 **Claude + CCR3/crew-proxy** 的模型切换与 key 降级，不负责安装 Codex/ZCode，也不会配置它们的 provider:
 
 ```bash
 git clone <repo> && cd claude-crew
@@ -62,12 +89,16 @@ crew send bob "看下这段"  # 给另一个会话的信箱投消息(见下「�
 crew inbox                # 读自己的信箱
 ```
 
-会话名缺省=当前目录名(重名自动加数字)。目录↔名字映射、每个会话的 session-id 存在
-`~/.local/share/claude-crew/`,所以在同一目录再敲 `crew` 会接回同一段对话。
+会话名缺省=当前目录名(重名自动加数字)。目录↔名字映射和会话状态存在
+`~/.local/share/claude-crew/`；同一目录再次运行 `crew` 会按该会话引擎的恢复行为继续或进入会话。
 
 **Flags:** `--model <名>` 选模型预设(`--backend` 是隐藏别名)· `--key <别名>` 切 API key(`--key -` 清除)· `--pick`(`-p`)**交互式菜单依次选 model → key → tmux**(装了 fzf 用 fzf 模糊搜索,否则数字菜单;命令行已给的那项自动跳过;当前目录已有会话时默认高亮它上次的配置,回车即沿用)· `--fresh` 开全新对话(不 `--resume`)· `--safe` 不加 bypass(**bypass 现已默认开**;`CREW_YOLO=0` 全局关)。切 `--model`/`--key` 后在交互终端会**自动 attach**。
 
-## 模型预设(走 CCR)
+上述 `--model`/`--key`/`--pick`/`--fresh` 参数说明针对 Claude/Codex 路径；ZCode 使用其 TUI 模型目录，并通过 `crew switch` 发起原生 `/model` 切换。`--safe` 用于 Claude；Codex 是否绕过审批/沙箱由 `CREW_CODEX_NO_BYPASS` 控制。
+
+## Claude 模型预设（走 CCR）
+
+本节及后续 CCR/crew-proxy 说明仅适用于 Claude Code 会话；Codex、ZCode 使用各自的 CLI/provider 配置。
 
 预设是 `~/.config/claude-crew/backends/<名>.conf`(bash source)。`crew models` 列出全部。
 每个预设定义走哪条路(`BASE_URL` / `MODEL` / `TOKEN`)以及 `KEY_MODE`(决定 `--key` 如何落地),
@@ -214,9 +245,7 @@ bind-key -T copy-mode-vi y                send-keys -X copy-pipe-and-cancel "pbc
 
 ## 说明与坑
 
-- **会话隔离。** 具名会话是持久的(`--resume`),且**继承所在目录的 `CLAUDE.md`**。
-  干净的一次性活请用新会话名 + 中性目录(或 `--fresh`)—— 否则旧对话历史或项目的
-  `CLAUDE.md` 会把 agent 带偏。
+- **会话隔离。** Claude 会话用 `--resume` 恢复，并继承工作目录的 `CLAUDE.md`。干净的一次性 Claude 任务请用新会话名 + 中性目录(或 `--fresh`)——否则旧对话历史或项目的 `CLAUDE.md` 可能影响执行。Codex、ZCode 按各自的历史/上下文机制工作。
 - **容器友好。** "后端起没起"的探测用 bash 内建 `/dev/tcp`(退化到 `nc`/`lsof`/`ss`),
   在没装 `lsof` 的极简容器里也能用 —— 用 `lsof` 判会静默失效、进而重复拉起后端。
 - **可移植 UUID**:`uuidgen` / `/proc` / `python3` / `node` / `openssl` 逐个兜底。

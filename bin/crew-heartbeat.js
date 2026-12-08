@@ -86,6 +86,7 @@ const CODEX_IDLE_RE_HB = /› Ask Codex to do anything/;
 const CODEX_BUSY_RE_HB = /Working \(\d+m(?:\s+\d+)?s?/;
 function paneIdle(paneName, agent) {
   try {
+    if (agent === 'zcode') return { idle: false, snapshot: '' };
     const isCodex = agent === 'codex';
     const cap = () => {
       const r = spawnSync('tmux', ['capture-pane', '-t', paneName, '-p'], { timeout: 2000, encoding: 'utf8' });
@@ -188,10 +189,13 @@ function sampleAll() {
                 }
               }
               if (lines) {
-                // 2026-11-27 codex 融入:按会话 agent 匹配 bin/claude 或 bin/codex
+                // 按会话 agent 匹配实际 CLI 进程；zcode idle 判据目前 fail-closed。
                 let agent = 'claude';
-                try { agent = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim() === 'codex' ? 'codex' : 'claude'; } catch (_) {}
-                const agentRe = agent === 'codex' ? /bin\/codex/ : /bin\/claude/;
+                try {
+                  const stored = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim();
+                  if (stored === 'codex' || stored === 'zcode') agent = stored;
+                } catch (_) {}
+                const agentRe = agent === 'codex' ? /bin\/codex/ : agent === 'zcode' ? /zcode(\.cjs)?(?:\s|$)/ : /bin\/claude/;
                 const m = lines.find((l) => agentRe.test(l));
                 if (m) claudePid = parseInt(m.trim().split(/\s+/)[0], 10);
               }
@@ -203,7 +207,10 @@ function sampleAll() {
           record = { name, ts, tmux: real, tmuxStatus: 'dead-repl', paneIdle: null, ctxPct: null, claudePid: null };
         } else {
           let agent = 'claude';
-          try { agent = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim() === 'codex' ? 'codex' : 'claude'; } catch (_) {}
+          try {
+            const stored = require('fs').readFileSync(path.join(CREW_STATE, name + '.agent'), 'utf8').trim();
+            if (stored === 'codex' || stored === 'zcode') agent = stored;
+          } catch (_) {}
           const { idle, snapshot } = paneIdle(real, agent);
           record = {
             name, ts, tmux: real, tmuxStatus: 'live',

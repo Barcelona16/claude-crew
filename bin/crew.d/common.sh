@@ -12,9 +12,24 @@ die() { log "$*"; exit 1; }
 agent_pid_of() {
   local ppid="${1:-}" agent="${2:-claude}"
   [ -n "$ppid" ] || return 0
-  # awk 匹配模式按 agent 选:claude → bin/claude,codex → bin/codex;空/未知值按 claude
+  # awk 匹配模式按 agent 选。未知值不回落 Claude,避免误把其他引擎空壳当活会话。
   local pat='bin\/claude'
-  [ "$agent" = "codex" ] && pat='bin\/codex'
+  case "$agent" in
+    codex) pat='bin\/codex' ;;
+    zcode) pat='(^|[/ ])zcode(\.cjs)?([[:space:]]|$)' ;;
+    claude) ;;
+    *) return 0 ;;
+  esac
+  # A tmux pane's pane_pid is the shell pid. Launchers commonly `exec` the
+  # agent, which replaces that shell and keeps the same pid; detect that case
+  # before looking for children (ZCode's standalone binary does this).
+  local _self
+  _self=$(ps -p "$ppid" -o pid=,command= 2>/dev/null || true)
+  if [ -n "$_self" ]; then
+    local _self_pid
+    _self_pid=$(printf '%s\n' "$_self" | awk -v pat="$pat" '$0 ~ pat {print $1; exit}')
+    [ -n "$_self_pid" ] && { printf '%s\n' "$_self_pid"; return 0; }
+  fi
   local _pids
   if _pids=$(ps --no-headers -o pid,cmd --ppid "$ppid" 2>/dev/null); then
     printf '%s\n' "$_pids" | awk -v pat="$pat" '$0 ~ pat {print $1; exit}'
@@ -24,12 +39,13 @@ agent_pid_of() {
 }
 claude_pid_of() { agent_pid_of "${1:-}" claude; }
 
-# agent_of <name> — 读会话的 agent 类型。$CREW_STATE/<name>.agent 值=codex → codex;
+# agent_of <name> — 读会话的 agent 类型。$CREW_STATE/<name>.agent 值=codex/zcode → 对应类型;
 # 其余(文件不存在/值为空或 claude/CREW_STATE 缺)→ claude(缺省语义在此,读方零成本)。
 agent_of() {
   local name="$1" v=""
   [ -n "$name" ] && [ -n "${CREW_STATE:-}" ] && [ -f "$CREW_STATE/$name.agent" ] && v=$(cat "$CREW_STATE/$name.agent" 2>/dev/null)
   [ "$v" = "codex" ] && { echo "codex"; return 0; }
+  [ "$v" = "zcode" ] && { echo "zcode"; return 0; }
   echo "claude"
 }
 

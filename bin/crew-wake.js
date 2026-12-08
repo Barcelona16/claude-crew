@@ -68,6 +68,7 @@ function tmuxExactName(target) {
 //   idle:行「› Ask Codex to do anything」(U+203A,输入框空;有输入时该行变成用户文本)
 //   busy:「• Working (Ns • esc to interrupt)」(秒计数递增,stability 兜变化)
 //   turn 结束:「Worked for 30s • 01:59」(非 busy —— Worked 不是 Working)
+// ZCode idle 提示尚无可靠样本，故 fail-closed：不识别为 idle，避免把消息注入运行中的 TUI。
 // paneIdle(paneName, agent):agent 缺省 claude(旧调用点兼容)。
 const CODEX_IDLE_RE = /› Ask Codex to do anything/;
 const CODEX_BUSY_RE = /Working \(\d+m(?:\s+\d+)?s?/;
@@ -77,11 +78,12 @@ function agentOfSession(session) {
     const fs = require('fs');
     const st = process.env.CREW_STATE || path.join(process.env.HOME || '/tmp', '.local/share/claude-crew');
     const v = fs.readFileSync(path.join(st, session + '.agent'), 'utf8').trim();
-    return v === 'codex' ? 'codex' : 'claude';
+    return v === 'codex' || v === 'zcode' ? v : 'claude';
   } catch (_) { return 'claude'; }
 }
 function paneIdle(paneName, agent) {
   try {
+    if (agent === 'zcode') return false;
     const isCodex = agent === 'codex';
     const cap = () => {
       const r = spawnSync('tmux', ['capture-pane', '-t', paneName, '-p'], { timeout: 2000, encoding: 'utf8' });

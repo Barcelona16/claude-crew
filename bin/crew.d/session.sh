@@ -133,10 +133,104 @@ codex_switch_pick() {
   cmd_spawn "$name"
 }
 
+# Return success only when the visible ZCode prompt is empty and idle. The
+# exact prompt marker is deliberately conservative: unfamiliar/localized UI,
+# a draft, or a running turn must not receive automated keystrokes.
+zcode_pane_ready_for_command() {
+  local screen="$1"
+  printf '%s\n' "$screen" | awk '
+    /Type a prompt/ { in_prompt=1; next }
+    in_prompt && /\| enabled/ { footer=1; exit }
+    in_prompt {
+      line=$0
+      gsub(/[[:space:]│╭╰─]/, "", line)
+      if (line != "") dirty=1
+    }
+    END { exit !(in_prompt && footer && !dirty) }
+  '
+}
+
+# ZCode's model selector contains a CCR provider/model selector. Crew's proxy
+# uses that provider prefix to prefer the matching key for the selected model.
+# Switch in-place using ZCode's native /model command; never restart the TUI
+# (ZCode CLI does not have a verified session-resume contract yet).
+zcode_switch_pick() {
+  local name="$1"
+  local cur_key cur_model picked_key model_opts configured_opts filtered picked_model
+  cur_key=$("$CS" get "$name" key 2>/dev/null || echo "")
+  cur_model=$("$CS" get "$name" backend 2>/dev/null || echo "")
+
+  local keys; keys=$(_list_keys)
+  [ -n "$keys" ] || { log "ZCode 切换需要 Crew keys.conf 中至少配置一个 key"; return 1; }
+  picked_key=$(printf '%s\n' "$keys" | _pick_one "选 key ($name,当前: ${cur_key:-无})" "$cur_key")
+  [ -n "$picked_key" ] || { log "未选择 key，保持不变"; return 0; }
+
+  model_opts=$(ccr_models_for_key_full "$picked_key")
+  [ -n "$model_opts" ] || { log "key '$picked_key' 没有关联的 CCR provider/model"; return 1; }
+  local config="$CREW_STATE/zcode/$name/home/.zcode/v2/provider_config.json"
+  if [ ! -f "$config" ]; then
+    config="${CREW_ZCODE_PERSONAL_PROVIDER_CONFIG:-${ZCODE_PERSONAL_PROVIDER_CONFIG_FILE:-$HOME/.zcode/v2/provider_config.json}}"
+  fi
+  configured_opts=""
+  [ -f "$config" ] && configured_opts=$(node "$SCRIPT_DIR/crew-zcode-config.js" --list-models --source "$config" 2>/dev/null || true)
+  filtered=$(printf '%s\n' "$model_opts" | while IFS= read -r model; do
+    [ -n "$model" ] || continue
+    printf '%s\n' "$configured_opts" | grep -qxF -- "$model" && printf '%s\n' "$model"
+  done)
+  [ -n "$filtered" ] || {
+    log "ZCode '$name' 启动时加载的模型目录没有 key '$picked_key' 的模型；未发送切换命令、key/model 状态未改。新会话会自动加载 Crew 模型目录；旧会话需先保存上下文，再由你决定是否重启以加载新模型（Crew 不会自动重启，避免丢失会话）"
+    return 1
+  }
+  picked_model=$(printf '%s\n' "$filtered" | _pick_one "选模型 ($name, key=$picked_key,当前: ${cur_model:-无})" "$cur_model")
+  [ -n "$picked_model" ] || { log "未选择模型，保持不变"; return 0; }
+  case "$picked_model" in
+    *[!a-zA-Z0-9._:/+-]*)
+      log "拒绝包含不安全字符的 ZCode model selector"
+      return 1
+      ;;
+  esac
+
+  local target screen
+  target=$("$CT" resolve "$name" 2>/dev/null || true)
+  [ -n "$target" ] || { log "找不到 '$name' 的 tmux pane；为避免丢失会话历史，不自动重启 ZCode"; return 1; }
+  screen=$(tmux capture-pane -p -t "$target" -S -80 2>/dev/null || true)
+  if ! zcode_pane_ready_for_command "$screen"; then
+    log "ZCode 界面不是已知的空闲输入状态（或有未发送草稿）；未发送切换命令、状态未改。请先在 ZCode 清空草稿并回到空输入界面后重试"
+    return 1
+  fi
+
+  tmux send-keys -t "$target" -l "/model $picked_model" 2>/dev/null \
+    && tmux send-keys -t "$target" Enter 2>/dev/null || {
+      log "向 ZCode TUI 发送 /model 失败；状态未改"
+      return 1
+    }
+  local i switched=0
+  for i in 1 2 3 4 5; do
+    sleep 1
+    screen=$(tmux capture-pane -p -t "$target" -S -80 2>/dev/null || true)
+    if printf '%s\n' "$screen" | awk -v model="$picked_model" 'index($0,model) && /\| enabled/ { ok=1 } END { exit !ok }'; then
+      switched=1
+      break
+    fi
+  done
+  [ "$switched" = 1 ] || {
+    log "ZCode 未确认切换到 '$picked_model'；Crew 状态未改。请检查 TUI 当前模型"
+    return 1
+  }
+
+  "$CS" set "$name" key "$picked_key" >/dev/null
+  "$CS" set "$name" backend "$picked_model" >/dev/null
+  log "ZCode '$name' 已切换：key=$picked_key model=${picked_model}（原生 TUI 即时切换，未重启）"
+}
+
 cmd_switch() {
   local name="$1"
   [ -z "$name" ] && die "usage: crew switch <会话>"
   [ -t 0 ] || die "crew switch 需交互终端;非交互请用: crew $name --key <K> --model <M>"
+  if [ "$(agent_of "$name" 2>/dev/null || echo claude)" = "zcode" ]; then
+    zcode_switch_pick "$name"
+    return $?
+  fi
   # 2026-11-27 codex 分支:免 key、网关直连菜单、不触碰 CCR 落地链
   if [ "$(agent_of "$name" 2>/dev/null || echo claude)" = "codex" ]; then
     codex_switch_pick "$name"
@@ -372,12 +466,14 @@ cmd_spawn() {
   local name="$1"; shift
   local task="$*"
   [ -z "$name" ] && die "no name"
+  local _spawn_agent="${AGENT:-}"
+  [ -z "$_spawn_agent" ] && _spawn_agent=$(agent_of "$name")
 
   # 2026-09-01:--pick 强制交互选(换模型/新起入口)。顺序先 key 后模型(与 switch/新起一致):
   # 选 key(默认会话现值)→ 从该 key 支持的模型选(默认现值;拿不到回落全量 backend)。放在 attach
   # 判断【之前】跑,选完的 BACKEND/KEY 被下面 live 换模型逻辑识别。仅 --pick 触发,不误伤纯 attach。
   # 需交互终端;非交互即使传 --pick 也跳过。
-  if [ "$PICK" = 1 ] && [ -t 0 ]; then
+  if [ "$PICK" = 1 ] && [ -t 0 ] && [ "$_spawn_agent" != zcode ]; then
     local _def_key; _def_key=$("$CS" get "$name" key 2>/dev/null || echo "")
     local _picked_key; _picked_key=$(_list_keys | _pick_one "选 key ($name)" "$_def_key")
     [ -n "$_picked_key" ] && KEY="$_picked_key"
@@ -430,13 +526,14 @@ cmd_spawn() {
       # tmux 壳)= 不算真 live。此时不该 attach 空壳(会 attach 到一个 bash shell,bootstrap 还会
       # 踩嵌套 attach rc=1),应 kill 空壳后往下 spawn 重起。复用 cmd_ls 的 pane_pid→agent_pid 查法。
       # 2026-11-27 codex 融入:探测按 agent 分支(活 codex 被误判空壳 → kill 重启的坑,spec §5.5)
-      local _pane_pid _claude_pid=""
+      local _pane_pid _agent_pid="" _agent_type
+      _agent_type=$(agent_of "$name")
       _pane_pid=$(tmux list-panes -t "$existing" -F '#{pane_pid}' 2>/dev/null | head -1)
       if [ -n "$_pane_pid" ]; then
-        _claude_pid=$(agent_pid_of "$_pane_pid" "$(agent_of "$name")")
+        _agent_pid=$(agent_pid_of "$_pane_pid" "$_agent_type")
       fi
-      if [ -z "$_claude_pid" ]; then
-        log "'$name' 的 tmux ($existing) 是空壳(无 claude 进程)→ kill 后重起(--resume 保历史)"
+      if [ -z "$_agent_pid" ]; then
+        log "'$name' 的 tmux ($existing) 是空壳(未发现 $_agent_type 进程)→ kill 后重起(--resume 保历史)"
         "$CT" kill "$name" 2>/dev/null || true
         # 不 exec attach,不进换模型块 —— 直接落下面 spawn 重起
       else
@@ -466,7 +563,7 @@ cmd_spawn() {
   # 交互选(新起会话"没输入就交互")。顺序:先选 key,再从【该 key 支持的模型】选(与 switch 一致,
   # 列真实模型名如 GLM-5.3/Claude-Opus-4.7,而非 backend 文件名)。拿不到该 key 的模型才回落全量
   # backend 名。已有记忆 backend 的(重起旧会话)不打扰。非交互(脚本)不弹。
-  if [ -z "$BACKEND" ] && [ -t 0 ] && ! "$CS" has "$name" backend 2>/dev/null; then
+  if [ -z "$BACKEND" ] && [ -t 0 ] && ! "$CS" has "$name" backend 2>/dev/null && [ "$_spawn_agent" != zcode ]; then
     # 1) 先选 key
     if [ -z "$KEY" ] && ! "$CS" has "$name" key 2>/dev/null; then
       local _pk; _pk=$(_list_keys | _pick_one "选 key ($name)" "")

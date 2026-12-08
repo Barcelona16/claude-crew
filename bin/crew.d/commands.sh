@@ -117,8 +117,8 @@ cmd_ls() {
         "$(_crew_json_esc "$name")" "$(_crew_json_esc "$status")" "$(_crew_json_esc "$backend")" \
         "$(_crew_json_esc "$key")" "$(_crew_json_esc "$dir")" "$(_crew_json_esc "$agent")"
     else
-      # 2026-11-27:codex 会话 NAME 列加 [codex] 徽章(claude 不加,列表保持干净)
-      printf '  %-20s %-9s %-56s %-10s %-30s\n' "${name}$([ "$agent" = codex ] && printf ' [codex]')" "$status" "$backend" "$key" "$dir"
+      # 非 Claude 引擎显式标记，避免看列表时误判运行时。
+      printf '  %-20s %-9s %-56s %-10s %-30s\n' "${name}$([ "$agent" != claude ] && printf ' [%s]' "$agent")" "$status" "$backend" "$key" "$dir"
     fi
   done
   [ "$json_out" -eq 1 ] && printf ']\n'
@@ -189,8 +189,8 @@ cmd_menu() {
     # 2026-09-02:让用户选启动模式(默认 tmux 后台常驻;no-tmux 前台占当前终端)
     local _mode; _mode=$(printf 'tmux (后台常驻,推荐)\nno-tmux (前台,占当前终端)\n' | _pick_one "启动模式 ($newname)" "tmux (后台常驻,推荐)")
     case "$_mode" in no-tmux*) NO_TMUX=1 ;; esac
-    # 2026-11-27 codex 融入:选 agent(claude 缺省;codex 走网关模型菜单,免 key 免 CCR 落地链)
-    local _agent; _agent=$(printf 'claude (默认)\ncodex\n' | _pick_one "agent 类型 ($newname)" "claude (默认)")
+    # 选择引擎；ZCode 不走 Crew 的 backend/model 选择链。
+    local _agent; _agent=$(printf 'claude (默认)\ncodex\nzcode\n' | _pick_one "agent 类型 ($newname)" "claude (默认)")
     case "$_agent" in codex*)
       AGENT="codex"
       "$CS" set "$newname" agent codex >/dev/null
@@ -201,6 +201,10 @@ cmd_menu() {
       else
         log "codex 模型列表拿不到(网关不可达且无 catalog);起会话后可用 crew switch 重选"
       fi
+      ;;
+    zcode*)
+      AGENT="zcode"
+      "$CS" set "$newname" agent zcode >/dev/null
       ;;
     esac
     cmd_spawn "$newname"   # 新起:cmd_spawn 里没传 --model 会自动弹选模型(claude 路径)

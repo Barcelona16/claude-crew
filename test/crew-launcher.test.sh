@@ -43,6 +43,22 @@ teardown() {
 trap teardown EXIT
 setup
 
+# macOS 自带 Bash 3.2 对 `source <(sed ...)` 有竞态：source 可能先读到 EOF，
+# 后续用到的 helper 函数便未定义。先把纯函数提取到普通临时文件，再 source。
+TEST_HELPERS="$CREW_STATE/launcher-test-functions.sh"
+sed -n \
+  -e '/^gen_uuid()/,/^}/p' \
+  -e '/^sid_alive()/,/^}/p' \
+  -e '/^_fallback_backend_key()/,/^}/p' \
+  -e '/^load_backend_conf()/,/^}/p' \
+  -e '/^_claude_projects_root()/,/^}/p' \
+  -e '/^_file_mtime_epoch()/,/^}/p' \
+  -e '/^_scan_same_name_transcripts()/,/^}/p' \
+  -e '/^_drift_warn()/,/^}/p' \
+  -e '/^build_claude_argv()/,/^}/p' \
+  "$CL" > "$TEST_HELPERS" || exit 1
+source "$TEST_HELPERS"
+
 # --- Case 1: usage error ---
 echo "--- Case 1: usage 错误 ---"
 "$CL" 2>/dev/null; ec=$?
@@ -150,8 +166,6 @@ echo "$out" | grep -qE "ready" && _ok "tmux mode --task 完成 log 'ready'" || _
 
 # ---- Case 12: sid_alive 4 场景(2026-09-01 §F 死 sid 自愈)---
 echo "--- Case 12: sid_alive 4 场景 ---"
-# source 出 sid_alive(纯 bash 函数,无副作用可直接引入)
-source <(sed -n '/^sid_alive()/,/^}/p' "$CL")
 JT="$(mktemp -d /tmp/sidalive.XXXXXX)"
 ALIVE="$JT/a.jsonl"
 printf '{"type":"mode","mode":"normal","sessionId":"alive-sid-1"}\n' > "$ALIVE"
@@ -175,8 +189,6 @@ CWD="$PWD"
 PROJDIR="$HOME/.claude/projects/$(printf '%s' "$CWD" | sed 's/[^A-Za-z0-9]/-/g')"
 mkdir -p "$PROJDIR"
 printf '{"type":"mode","mode":"normal","sessionId":"someone-else-sid"}\n' > "$PROJDIR/$DEAD_SID.jsonl"
-# source build_claude_argv 相关(gen_uuid/sid_alive/load_backend_conf 也带上)
-source <(sed -n '/^gen_uuid()/,/^}/p; /^sid_alive()/,/^}/p; /^load_backend_conf()/,/^}/p; /^build_claude_argv()/,/^}/p' "$CL")
 load_backend_conf "$N" >/dev/null 2>&1
 argv_out=$(build_claude_argv "$N" 0 "$CWD" 2>/dev/null)
 # 断言:1) argv 不含 --resume $DEAD_SID  2) prev_sid=$DEAD_SID  3) 新 sid 已生成 4) --session-id 新 sid
@@ -208,7 +220,7 @@ prev=$("$CS" get "$N" prev_sid 2>/dev/null || echo "")
 # ---- Case 15-18: _fallback_backend_key 众数 fallback(2026-09-02 P1)---
 echo "--- Case 15: _fallback_backend_key 空 state → 空返回 ---"
 FB_STATE="$CREW_STATE/fbstate15"; mkdir -p "$FB_STATE"
-result=$(CREW_STATE="$FB_STATE" bash -c "source <(sed -n '/^_fallback_backend_key()/,/^}/p' '$CL'); _fallback_backend_key")
+result=$(CREW_STATE="$FB_STATE" bash -c "source '$TEST_HELPERS'; _fallback_backend_key")
 [ -z "$result" ] && _ok "空 state 返空(无候选)" || _ng "空 state 应返空,实际='$result'" ""
 
 echo "--- Case 16: 众数统计 ---"
@@ -216,13 +228,13 @@ FB_STATE="$CREW_STATE/fbstate16"; mkdir -p "$FB_STATE"
 # 3 个 newkey + 1 个 joycode
 for n in a b c; do echo -n "newkey-4.7,Claude-Opus-4.7-joybuilder" > "$FB_STATE/$n.backend"; echo -n "newkey" > "$FB_STATE/$n.key"; done
 echo -n "joycode-oai,GLM-5.3" > "$FB_STATE/d.backend"; echo -n "joycode" > "$FB_STATE/d.key"
-result=$(CREW_STATE="$FB_STATE" bash -c "source <(sed -n '/^_fallback_backend_key()/,/^}/p' '$CL'); _fallback_backend_key")
+result=$(CREW_STATE="$FB_STATE" bash -c "source '$TEST_HELPERS'; _fallback_backend_key")
 [[ "$result" == *"newkey-4.7,Claude-Opus-4.7-joybuilder"* ]] && _ok "众数返 newkey 系(3:1)" || _ng "众数错: '$result'" ""
 [[ "$result" == *newkey* ]] && _ok "key 众数返 newkey" || _ng "key 众数错" ""
 
 echo "--- Case 17: env override 优先于众数 ---"
 result=$(CREW_STATE="$FB_STATE" CREW_FALLBACK_MODEL="joycode-oai,GLM-5.3" CREW_FALLBACK_KEY="joycode" \
-  bash -c "source <(sed -n '/^_fallback_backend_key()/,/^}/p' '$CL'); _fallback_backend_key")
+  bash -c "source '$TEST_HELPERS'; _fallback_backend_key")
 [[ "$result" == "joycode-oai,GLM-5.3"$'\t'"joycode" ]] && _ok "env override 生效" || _ng "override 失败: '$result'" ""
 
 echo "--- Case 18: load_backend_conf 空 backend 走 fallback + 写 state ---"
@@ -231,9 +243,8 @@ FB_STATE="$CREW_STATE/fbstate18"; mkdir -p "$FB_STATE"
 echo -n "newkey-4.7,Claude-Opus-4.7-joybuilder" > "$FB_STATE/existing.backend"
 echo -n "newkey" > "$FB_STATE/existing.key"
 # 目标 orphan 无 backend/key state
-# source 出所有必要函数
 result=$(CREW_STATE="$FB_STATE" CREW_HOME="$CREW_HOME" bash -c "
-  source <(sed -n '/^_fallback_backend_key()/,/^}/p; /^load_backend_conf()/,/^}/p' '$CL')
+  source '$TEST_HELPERS'
   CS='$CS'
   load_backend_conf orphan 2>&1
   echo '---STATE---'
@@ -368,9 +379,6 @@ fi
 # 存在更新的 transcript → fail-loud 告警,但**不静默切换**(切换是用户决策)。
 # HOME 指向临时目录,避免扫到真 ~/.claude/projects;也可用 CREW_CLAUDE_PROJECTS_DIR 覆写。
 # ============================================================================
-# 重新 source 一遍 build_claude_argv(Case 13/14 里 source 的是改造前版本),连同漂移体检的辅助函数
-source <(sed -n '/^gen_uuid()/,/^}/p; /^sid_alive()/,/^}/p; /^load_backend_conf()/,/^}/p; /^_claude_projects_root()/,/^}/p; /^_file_mtime_epoch()/,/^}/p; /^_scan_same_name_transcripts()/,/^}/p; /^_drift_warn()/,/^}/p; /^build_claude_argv()/,/^}/p' "$CL")
-
 # ---- Case 26: 同名 + 更新的 transcript → 告警(含新 sid/cwd/恢复指引),argv 仍 resume 老 sid ----
 echo "--- Case 26: sid 漂移 → 告警但不静默切换 ---"
 N="${TEST_PREFIX}-drift"
