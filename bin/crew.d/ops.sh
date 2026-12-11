@@ -32,8 +32,10 @@ cmd_install_hooks() {
 }
 
 cmd_doctor() {
-  local fix=0
-  [ "${1:-}" = "--fix" ] && fix=1
+  local fix=0 probe=0
+  for _a in "$@"; do
+    case "$_a" in --fix) fix=1 ;; --probe) probe=1 ;; esac
+  done
   # 2026-10-20:doctor 修复力升级 —— 链路问题分两类:
   #   进程类(proxy/CCR 挂了、双起抢端口):--fix 自动拉起/去重,零人工;
   #   配置类(base_url 指错、drift):仍只报告 —— 改 key 必人工 apply 的宪法不动。
@@ -145,7 +147,67 @@ sys.exit(0 if 'apiKeyHelper' in d else 1)" 2>/dev/null; then
         fi
       fi
     fi
-    # ③ provider map vs live CCR 分叉(改 key 没 apply 就是这个)。
+    # ③ 实例数:kickstart -k 只杀 launchd 自己的 PID,fork 出的 gateway 变孤儿。
+    #    2026-12-12 实测一周堆 5 个,最老的 7 天持有失效上游连接 → 全模型 502
+    #    "All target providers failed"。而 nc -z 只能证明 3456 在听(它确实在听),
+    #    所以这一项必须单独查,否则端口检查永远绿。
+    local ccr_pat="claude-code-router/dist/main" ccr_n
+    if command -v pgrep >/dev/null 2>&1; then
+      ccr_n=$(pgrep -f "$ccr_pat" 2>/dev/null | wc -l | tr -d ' ')
+      ccr_n=${ccr_n:-0}
+      if [ "$ccr_n" -gt 2 ]; then
+        echo "  ✗ CCR 有 $ccr_n 个进程(期望 2:daemon + gateway)—— 残留进程会持有失效上游连接 → 全模型 502"
+        link_bad=1
+        if [ "$fix" = 1 ]; then
+          cmd_ccr_restart && ccr_n=$(pgrep -f "$ccr_pat" 2>/dev/null | wc -l | tr -d ' ')
+          [ "${ccr_n:-0}" -le 2 ] && { echo "  ✓ --fix:CCR 已重启,实例数 $ccr_n"; link_bad=0; }
+        else
+          echo "    修:crew ccr-restart(先收割残留再 kickstart,会校验实例数)"
+        fi
+      else
+        echo "  ✓ CCR 进程数 $ccr_n(期望 2)"
+      fi
+    fi
+
+    # ④ 端到端真打一枪(crew doctor --probe):端口在听 ≠ 上游活着。2026-12-12 那次
+    #    3456 在听、web RPC 也通,唯一能证伪的就是真发一次推理请求。
+    if [ "$probe" = 1 ] && command -v python3 >/dev/null 2>&1; then
+      local probe_out
+      probe_out=$(CREW_PROBE_PORT="$proxy_port" CREW_PROBE_KEYS="$CREW_HOME/keys.conf" \
+        CREW_PROBE_MODEL="${CREW_DOCTOR_PROBE_MODEL:-GLM-5.2}" python3 - <<'PYEOF' 2>&1
+import json, os, re, time, urllib.error, urllib.request
+port = os.environ.get("CREW_PROBE_PORT", "8788")
+model = os.environ.get("CREW_PROBE_MODEL", "GLM-5.2")
+try:
+    kf = dict(re.findall(r"^(\w+)=(\S+)$", open(os.environ["CREW_PROBE_KEYS"]).read(), re.M))
+except (OSError, KeyError):
+    print("SKIP no keys.conf"); raise SystemExit(0)
+key = next(iter(kf.values()), "")
+body = {"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/messages",
+    data=json.dumps(body).encode(),
+    headers={"x-api-key": key, "content-type": "application/json"})
+t0 = time.time()
+try:
+    r = urllib.request.urlopen(req, timeout=45)
+    r.read()
+    print(f"OK {r.status} {time.time()-t0:.1f}s {model}")
+except urllib.error.HTTPError as e:
+    print(f"FAIL HTTP {e.code} {time.time()-t0:.1f}s {model} :: {e.read().decode()[:200]}")
+except Exception as e:
+    print(f"FAIL {type(e).__name__} {model} :: {str(e)[:160]}")
+PYEOF
+)
+      case "$probe_out" in
+        OK*)   echo "  ✓ 端到端探活通过:$probe_out" ;;
+        SKIP*) echo "  - 端到端探活跳过:$probe_out" ;;
+        *)     echo "  ✗ 端到端探活失败:$probe_out"
+               echo "    分层定位:curl -m3 http://127.0.0.1:$proxy_port/api/health(看 ccr_instances)→ crew ccr-restart → 仍失败再查上游登录态(joycode 系:curl :8765)"
+               link_bad=1 ;;
+      esac
+    fi
+
+    # ⑤ provider map vs live CCR 分叉(改 key 没 apply 就是这个)。
     #    token 来源:env(CREW_CCR_WEB_TOKEN)> launchd plist 的 proxy Label(com.claudecrew.proxy,
     #    setup.sh 装机时写入)> 放弃(报 skip)。不猜 token、不写死。
     local adapter="${CREW_CCR_V3_ADAPTER:-$CREW_HOME/ccr_v3.py}"
@@ -354,7 +416,7 @@ crew —— 多引擎 Agent 常驻会话管理器（Claude Code / Codex / ZCode�
   crew send <名字> "消息"    给会话发消息(它忙则排队,闲则唤醒)
   crew dsh [流水线]         终端连远程 dsh:选流水线→连 lead,/switch 切子代理
   crew status <名字>        看会话健康(心跳/未读/挂起)
-  crew doctor              自检(含 401 防复发链路检查)
+  crew doctor              自检(含 401 防复发链路检查、CCR 实例数;--fix 自动修进程类;--probe 端到端真打一枪)
   crew ccr-restart         重启 CCR 网关(先收割 fork 残留进程,再 kickstart,最后校验实例数)
   crew kill <名字>          删会话
   crew find <关键词>        搜历史会话(Top5 候选)
