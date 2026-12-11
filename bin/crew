@@ -151,6 +151,7 @@ case "$CMD" in
   sync-models|syncmodels) cmd_sync_models "$@" ;;
   model-switch|switch-model) cmd_model_switch "$@" ;;
   doctor)       cmd_doctor "$@" ;;
+  ccr-restart)  cmd_ccr_restart "$@" ;;
   install-hooks) cmd_install_hooks "$@" ;;
   version)      case "${1:-}" in --notes|-n) cmd_version_notes "$@";; *) cmd_version "$@";; esac ;;
   switch)       cmd_switch "$@" ;;

@@ -443,7 +443,16 @@ function renderLatency(lat){
 function renderSvcStatus(h){
   const el=$('#svcStatus');if(!el)return;
   const ok=v=>v?'<span style="color:#4ec98a">✓</span>':'<span style="color:#e5534b">✗</span>';
-  el.innerHTML='<div style="margin:4px 0 10px;font-size:12px">服务状态: proxy '+ok(h&&h.proxy)+' <span class=dim>/</span> CCR '+ok(h&&h.ccr)+(h&&h.ccr?'':' <span class=dim>(3456 无响应,转发会失败)</span>')+'</div>';
+  // n=-1 => ps unavailable; >2 => leaked CCR forks (kickstart -k does not reap
+  // them, and the eldest eventually holds dead upstream sockets).
+  const n=h?h.ccr_instances:undefined;
+  let inst='';
+  if(typeof n==='number'&&n>=0){
+    const bad=n>2;
+    inst=' <span class=dim>/</span> 实例 <span style="color:'+(bad?'#e0a94f':'#8b95a3')+'">'+n+'</span>';
+    if(bad)inst+=' <span style="color:#e0a94f" title="kickstart -k 不会回收 fork，残留进程会持有失效的上游连接">⚠ 有残留,跑 crew ccr-restart</span>';
+  }
+  el.innerHTML='<div style="margin:4px 0 10px;font-size:12px">服务状态: proxy '+ok(h&&h.proxy)+' <span class=dim>/</span> CCR '+ok(h&&h.ccr)+(h&&h.ccr?'':' <span class=dim>(3456 无响应,转发会失败)</span>')+inst+'</div>';
 }
 function draw(){
   const cv=$('#tokenChart');const dpr=window.devicePixelRatio||1;
@@ -541,6 +550,20 @@ setInterval(()=>{refreshOps();},15000);
 </script></body></html>"""
 
 
+
+
+def _ccr_instance_count():
+    """Count live CCR processes (`.../claude-code-router/dist/main/...`).
+    Expected steady state is 2 (daemon + forked gateway); kickstart -k does not
+    reap the fork, so leaked processes accumulate and the eldest holds dead
+    upstream sockets. Returns -1 when ps is unavailable (unknown, not 0)."""
+    try:
+        out = subprocess.run(["ps", "-axo", "command"], capture_output=True,
+                             text=True, timeout=2.0).stdout
+    except (OSError, subprocess.SubprocessError):
+        return -1
+    return sum(1 for line in out.splitlines()
+               if "claude-code-router/dist/main" in line and "ps -axo" not in line)
 
 
 def _ccr_tcp_healthy(timeout=1.0):
@@ -872,7 +895,8 @@ class Handler(BaseHTTPRequestHandler):
         out["latency"] = LATENCY.report()
         # 2026-10-28:服务状态行。proxy 自身隐式健康(本响应就是它发的);CCR 用 1s TCP
         # connect 探测 127.0.0.1:3456。纯新增字段,不含任何敏感信息。
-        out["health"] = {"proxy": True, "ccr": _ccr_tcp_healthy()}
+        out["health"] = {"proxy": True, "ccr": _ccr_tcp_healthy(),
+                         "ccr_instances": _ccr_instance_count()}
         if entry.get("admin"):
             # give the admin dropdown the login list here, so it needs no extra (and no
             # unauthenticated /api/status) call through the gateway. Union the login table
@@ -907,7 +931,8 @@ class Handler(BaseHTTPRequestHandler):
                         "state": b["state"], "cooldown_left": b["cooldown_left"]})
         # served model names (policy keys) — not secret; lets an unrestricted login discover
         # what the pool offers via /v1/models without needing the admin-only /api/policy.
-        return self._send_json({"pool": out, "models": sorted(load_policy().keys())})
+        return self._send_json({"pool": out, "models": sorted(load_policy().keys()),
+                                "ccr": _ccr_tcp_healthy(), "ccr_instances": _ccr_instance_count()})
 
     # -- admin: full key pool for management (masked keys + models + policy rank + health).
     #    alias is returned because delete/policy ops target it, but the UI shows the masked

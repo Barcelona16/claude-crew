@@ -129,11 +129,43 @@ fi
 echo "-- planned restarts:$to_restart"
 
 # --- 5: restart + verify -----------------------------------------------------
+# `launchctl kickstart -k` kills only the launchd job's own PID, NOT processes it
+# forked. CCR is a daemon + gateway pair, so every restart can leave the fork
+# orphaned; by 2026-12-12 five of them had piled up over a week and the eldest
+# (7d uptime) held dead upstream sockets -> "All target providers failed" 502.
+# Reap by program signature before kickstart, then assert the count afterwards.
+SERVICE_PATTERN_ccr="claude-code-router/dist/main"
+service_expected_count() {   # steady state: daemon + forked gateway
+  case "$1" in com.claudecrew.ccr) echo 2 ;; *) echo 1 ;; esac
+}
+service_stale_pids() {       # $1 = label; prints PIDs matching that service's pattern
+  local pat
+  case "$1" in com.claudecrew.ccr) pat="$SERVICE_PATTERN_ccr" ;; *) return 0 ;; esac
+  pgrep -f "$pat" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'
+}
+
+wait_ports() {   # $1 = comma-separated ports, $2 = timeout seconds
+  # A fixed `sleep 4` gave false FAILs: python 3.14 + dual-stack bind on a busy
+  # box can take longer, and the port check then ran before bind.
+  local ps="$1" limit="${2:-20}" i=0 p ok oldifs
+  while [ "$i" -lt "$limit" ]; do
+    ok=1
+    oldifs="$IFS"; IFS=','
+    for p in $ps; do
+      lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 || ok=0
+    done
+    IFS="$oldifs"
+    [ "$ok" = 1 ] && return 0
+    sleep 1; i=$((i+1))
+  done
+  return 1
+}
+
 verify_service() {
   # $1 = label, $2 = portlist (comma-separated)
   local label="$1"; local ports="$2"
   local plist="$PLIST_DIR/$label.plist"
-  local errlog before_size now_size pid p new_tail
+  local errlog before_size now_size pid p new_tail stale still want
 
   # log path from plist (never hardcoded)
   errlog=$(plutil -extract StandardErrorPath raw "$plist" 2>/dev/null || echo "")
@@ -145,9 +177,22 @@ verify_service() {
     return 0
   fi
 
+  stale=$(service_stale_pids "$label")
+  if [ -n "$stale" ]; then
+    echo "  reap stale $label: $stale"
+    pkill -f "$SERVICE_PATTERN_ccr" 2>/dev/null
+    sleep 2
+    still=$(service_stale_pids "$label")
+    if [ -n "$still" ]; then
+      echo "  still alive, SIGKILL: $still"
+      pkill -9 -f "$SERVICE_PATTERN_ccr" 2>/dev/null
+      sleep 1
+    fi
+  fi
+
   echo "  kickstart $label"
   launchctl kickstart -k "gui/$(id -u)/$label"
-  sleep 4
+  wait_ports "$ports" 20 || true
 
   # global `launchctl list` still emits "PID  Status  Label" short columns;
   # `launchctl list <label>` on modern macOS dumps the whole plist — avoid it.
@@ -169,6 +214,19 @@ verify_service() {
     fi
   done
   IFS="$old_ifs"
+
+  # instance-count assertion: a leaked fork would survive the restart and keep
+  # serving from dead sockets, which shows up much later as an all-model 502.
+  want=$(service_expected_count "$label")
+  if [ "$label" = "com.claudecrew.ccr" ]; then
+    new_tail=$(service_stale_pids "$label")
+    p=$(echo "$new_tail" | wc -w | tr -d ' ')
+    if [ "$p" -gt "$want" ]; then
+      echo "  FAIL: $p CCR processes alive (expected $want): $new_tail" >&2
+      return 1
+    fi
+    echo "  instances=$p (expected $want)"
+  fi
 
   # new err-log tail (bytes appended since restart) must not contain traceback
   if [ -n "$errlog" ] && [ -f "$errlog" ]; then

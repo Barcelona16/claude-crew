@@ -272,6 +272,37 @@ sys.exit(0 if 'apiKeyHelper' in d else 1)" 2>/dev/null; then
   fi
 }
 
+cmd_ccr_restart() {
+  # 2026-12-12:CCR 是 launchd 守护进程 + fork 出的 gateway 两个进程,
+  # `launchctl kickstart -k` 只杀 launchd 自己那个 PID, fork 出来的 gateway 变
+  # 孤儿,每次重启留一个。实测一周堆了 5 个,最老的跑了 7 天,连接池里全是失效
+  # 上游连接 → 所有模型 502 "All target providers failed"。这里先按签名收割再重启。
+  local pat="claude-code-router/dist/main"
+  local n_before n_after
+  n_before=$(pgrep -f "$pat" 2>/dev/null | wc -l | tr -d ' ')
+  echo "ccr: $n_before 个进程(期望 2:daemon + gateway)"
+  if [ "$n_before" -gt 0 ]; then
+    echo "  reap: $(pgrep -f "$pat" 2>/dev/null | tr '\n' ' ')"
+    pkill -f "$pat" 2>/dev/null
+    sleep 2
+    pgrep -f "$pat" >/dev/null 2>&1 && { echo "  SIGKILL 残留"; pkill -9 -f "$pat" 2>/dev/null; sleep 1; }
+  fi
+  launchctl kickstart -k "gui/$(id -u)/com.claudecrew.ccr" >/dev/null 2>&1
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    lsof -nP -iTCP:3456 -sTCP:LISTEN >/dev/null 2>&1 && break
+  done
+  n_after=$(pgrep -f "$pat" 2>/dev/null | wc -l | tr -d ' ')
+  if ! lsof -nP -iTCP:3456 -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "ccr: FAIL — :3456 未监听(看 ~/.claude-code-router/ccr.launchd.err.log)" >&2
+    return 1
+  fi
+  echo "ccr: OK — :3456 监听中,进程数 $n_after"
+  [ "$n_after" -gt 2 ] && echo "ccr: WARN — 仍有 $n_after 个进程(期望 2)" >&2
+  return 0
+}
+
 cmd_version() {
   local commit
   commit=$(cd "$SCRIPT_DIR/.." && git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -324,6 +355,7 @@ crew —— 多引擎 Agent 常驻会话管理器（Claude Code / Codex / ZCode�
   crew dsh [流水线]         终端连远程 dsh:选流水线→连 lead,/switch 切子代理
   crew status <名字>        看会话健康(心跳/未读/挂起)
   crew doctor              自检(含 401 防复发链路检查)
+  crew ccr-restart         重启 CCR 网关(先收割 fork 残留进程,再 kickstart,最后校验实例数)
   crew kill <名字>          删会话
   crew find <关键词>        搜历史会话(Top5 候选)
   crew version             版本(--notes 看 release note)

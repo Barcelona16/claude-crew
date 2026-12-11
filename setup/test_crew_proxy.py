@@ -550,7 +550,10 @@ try:
     check("keys no key -> 200 (admin)", r.status == 200)
     req = urllib.request.Request(PROXY + "/api/health")
     r = urllib.request.urlopen(req, timeout=10)
+    hbody = json.loads(r.read().decode())
     check("health no key -> 200", r.status == 200)
+    # 2026-12-12: 实例数必须回传(kickstart -k 不回收 fork,残留进程会持有失效上游连接)
+    check("health reports ccr_instances", isinstance(hbody.get("ccr_instances"), int))
 except urllib.error.HTTPError as e:
     check("trusted endpoints reachable", False)
     print("  HTTP error:", e.code, e.read(200))
